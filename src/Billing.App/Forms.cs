@@ -97,7 +97,8 @@ public sealed class DateField : StackPanel
 }
 
 /// <summary>A text box that offers matching records while typing. Any text may also be left as typed.
-/// As a drop-down it lists everything as soon as it is entered, with its text selected, so typing starts a new search at once.</summary>
+/// As a drop-down it shows only matches for what is typed; the arrow button (or the Down key in an empty box) lists everything,
+/// and typing after that narrows the list again. Entering the box selects its text, so typing starts a new search at once.</summary>
 public sealed class SuggestBox : StackPanel
 {
     private sealed record Match(object Value, string Main, string Detail)
@@ -116,7 +117,7 @@ public sealed class SuggestBox : StackPanel
     public bool IsOffering => popup.IsOpen && list.SelectedItem is not null;
 
     /// <param name="label">Shown above the box, or only read out by screen readers when <paramref name="compact"/>.</param>
-    /// <param name="dropdown">Lists every record on entering, not only after typing, with a button that opens the list.</param>
+    /// <param name="dropdown">Has a button that lists every record; otherwise matches appear only while typing.</param>
     public SuggestBox(string label, Func<string, IEnumerable<(object Value, string Main, string Detail)>> source, bool compact = false, bool dropdown = false)
     {
         (this.source, this.dropdown) = (source, dropdown);
@@ -127,7 +128,7 @@ public sealed class SuggestBox : StackPanel
             Box.Padding = new Thickness(Box.Padding.Left, 0, 30, 0);
             var open = new Button { Content = Ui.Icon(Glyph.Down, 11, "InkSoft"), Style = Ui.Style("Quiet"), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, MinHeight = 24, MinWidth = 28, Padding = new Thickness(0), Focusable = false, Margin = new Thickness(0, 0, 2, 0) };
             AutomationProperties.SetName(open, $"Show all for {label}");
-            open.Click += (_, _) => { if (popup!.IsOpen) popup.IsOpen = false; else if (Box.IsKeyboardFocused) Offer(all: true); else Box.Focus(); };
+            open.Click += (_, _) => { if (popup!.IsOpen) popup.IsOpen = false; else { if (!Box.IsKeyboardFocused) Box.Focus(); Offer(all: true); } };
             Children.Add(new Grid { Children = { Box, open } });
             // A click into the box selects its text, as entering it with Tab does.
             Box.PreviewMouseLeftButtonDown += (_, e) => { if (Box.IsKeyboardFocused) return; Box.Focus(); e.Handled = true; };
@@ -150,8 +151,7 @@ public sealed class SuggestBox : StackPanel
         Box.GotKeyboardFocus += (_, _) =>
         {
             if (!dropdown) { if (Box.Text.Length == 0) Offer(); return; }
-            Box.SelectAll();
-            Offer(all: true);
+            Box.SelectAll(); // nothing is listed until something is typed or the arrow button is used
         };
         Box.LostKeyboardFocus += (_, _) => popup.IsOpen = false;
         Unloaded += (_, _) => popup.IsOpen = false;
@@ -176,6 +176,7 @@ public sealed class SuggestBox : StackPanel
     /// <param name="all">Everything, whatever is typed: the drop-down on entering.</param>
     private void Offer(bool all = false)
     {
+        if (dropdown && !all && Box.Text.Trim().Length == 0) { popup.IsOpen = false; return; } // an empty box lists nothing
         var matches = source(all ? "" : Box.Text.Trim()).Take(dropdown ? 500 : 30).Select(x => new Match(x.Item1, x.Item2, x.Item3)).ToList();
         list.ItemsSource = matches;
         list.SelectedIndex = dropdown && !all && matches.Count > 0 && Box.Text.Trim().Length > 0 ? 0 : -1;
@@ -189,7 +190,7 @@ public sealed class SuggestBox : StackPanel
 
     private void OnKey(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Down && !popup.IsOpen) Offer();
+        if (e.Key == Key.Down && !popup.IsOpen) Offer(all: dropdown && Box.Text.Trim().Length == 0);
         if (!popup.IsOpen) return;
         switch (e.Key)
         {

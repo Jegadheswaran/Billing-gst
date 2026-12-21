@@ -42,12 +42,12 @@ public sealed record RecoveryRequest(long Id, string Username, string FullName, 
 /// 60 seconds at the earliest, which ends the earlier one). This program never sees a code: a right code earns a receipt signed by
 /// the service, and a verification counts here only once that receipt's signature, installation, purpose, address and binding all
 /// match, and it has not been used before. Logins, passwords and every business record stay in the local database.
-/// At most <see cref="CodesPerHour"/> codes per login per hour are asked for, on top of the service's own limits.
+/// Sending limits are left to the email service; this program keeps only the 60-second wait between codes and 5 wrong tries.
 /// </summary>
 public sealed class AccountSecurity(Database db, IOtpService otp)
 {
     public static readonly TimeSpan CodeLife = TimeSpan.FromMinutes(5), FlowLife = TimeSpan.FromMinutes(15), ResendAfter = TimeSpan.FromSeconds(60);
-    public const int MaxAttempts = 5, CodesPerHour = 6, FlowsPerHour = 6, RecoveryRequestsPerDay = 3;
+    public const int MaxAttempts = 5, CodesPerHour = 1000, FlowsPerHour = 1000, RecoveryRequestsPerDay = 3;
     private int legacyMobileCodesRetired;
 
     private const string ResetCodeNote = "If this address is eligible, a code will arrive by email. It expires after five minutes.";

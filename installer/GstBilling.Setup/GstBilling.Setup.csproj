@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- "GST Billing Setup.exe": one file that installs the program for the signed-in Windows user. Built by build/make-setup.sh,
+       which supplies the program as a zip in PayloadZip. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework><OutputType>WinExe</OutputType><UseWPF>true</UseWPF>
+    <AssemblyName>GST Billing Setup</AssemblyName><RootNamespace>GstBilling.Setup</RootNamespace>
+    <AssemblyTitle>GST Billing Setup</AssemblyTitle>
+    <ApplicationIcon>..\..\src\Billing.App\Assets\app.ico</ApplicationIcon>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(PayloadZip)' != ''">
+    <EmbeddedResource Include="$(PayloadZip)" LogicalName="payload.zip" />
+  </ItemGroup>
+</Project>

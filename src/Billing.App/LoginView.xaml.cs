@@ -80,7 +80,7 @@ public partial class LoginView : UserControl
     private static TextBlock Title(string text) => new() { Text = text, Style = Ui.Style("Title"), FontSize = 26, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap };
     private Button Back() => Ui.Button("Back to sign in", "Link", BackToSignIn);
 
-    /// <summary>A login whose email and mobile still need their codes. Signed in as soon as both are verified.</summary>
+    /// <summary>A login whose email needs verification. Signed in as soon as it is verified.</summary>
     private async void Activate(string username, string password, string token)
     {
         OtpStatus? sent = null;
@@ -94,31 +94,31 @@ public partial class LoginView : UserControl
             Session? session = null;
             await Ui.Run(screen, message, () => { Security.Activate(status.Token); session = users.SignIn(username, password); }, () => window.ShowHome(session!));
         };
-        foreach (var x in new UIElement[] { Title("Verify your login"), SecurityFlows.Lead("Enter the code sent to your email and the code sent to your mobile. Your login works once both are verified."), panel, message, Back() })
+        foreach (var x in new UIElement[] { Title("Verify your login"), SecurityFlows.Lead("Enter the code sent to your email. Your login works once it is verified."), panel, message, Back() })
             screen.Children.Add(x);
         ShowExtra(screen);
     }
 
-    /// <summary>Forgot password: codes to the verified email and mobile, both needed, then a new password.</summary>
+    /// <summary>Forgot password: an email code, then a new password.</summary>
     private void Forgot()
     {
-        var name = new TextField { Label = "Username", MaxLength = 40, Text = Username.Text };
+        var name = new TextField { Label = "Registered email address", MaxLength = 254 };
         var message = new Message();
         var form = Ui.Stack();
-        var send = Ui.Button("Send codes", "Primary", async () =>
+        var send = Ui.Button("Send email code", "Primary", async () =>
         {
-            var typed = name.Text;
+            var typed = name.Text.Trim();
             OtpStatus? sent = null;
             await Ui.Run(form, message, () => sent = Security.StartPasswordReset(typed), () => { });
             if (sent is null) return;
-            var panel = new OtpPanel(Security, sent);
-            panel.Completed += status => ChoosePassword(typed, status.Token);
-            ShowExtra(Title("Enter both codes"), SecurityFlows.Lead("One code went to your email and another to your mobile. Each works once and for 5 minutes."), panel, Back());
+            var panel = new OtpPanel(Security, sent, privateRecovery: true);
+            panel.Completed += status => ChoosePassword(status.Token);
+            ShowExtra(Title("Enter your email code"), SecurityFlows.Lead("If the address is eligible, a code was sent. It works once and expires in 5 minutes."), panel, Back());
         });
         (send.IsDefault, send.MinHeight, send.Margin) = (true, 40, new Thickness(0, 4, 0, 14));
         var code = Ui.Button("Use the administrator recovery code instead", "Link", OpenRecoveryCode);
-        var lost = Ui.Button("Lost both your email and mobile? Ask for account recovery", "Link", RequestRecovery);
-        foreach (var x in new UIElement[] { Title("Reset your password"), SecurityFlows.Lead("A code goes to your verified email and another to your verified mobile number. You need both."), name, message, send, code, lost, Back() })
+        var lost = Ui.Button("Lost access to your email? Ask for account recovery", "Link", RequestRecovery);
+        foreach (var x in new UIElement[] { Title("Reset your password"), SecurityFlows.Lead("Enter your registered email address. If it belongs to an active login with a verified email, a code can be sent."), name, message, send, code, lost, Back() })
         {
             if (x is Button { Style: var style } link && style == Ui.Style("Link")) link.Margin = new Thickness(0, 0, 0, 8);
             form.Children.Add(x);
@@ -126,7 +126,7 @@ public partial class LoginView : UserControl
         ShowExtra(form);
     }
 
-    private void ChoosePassword(string username, string token)
+    private void ChoosePassword(string token)
     {
         var (first, second) = (new PasswordField { Label = "New password, at least 8 characters" }, new PasswordField { Label = "New password again" });
         var message = new Message();
@@ -138,22 +138,22 @@ public partial class LoginView : UserControl
             var done = false;
             await Ui.Run(form, message, () => { Security.ResetPassword(token, chosen); done = true; }, () => { });
             if (!done) return;
-            Username.Text = username;
+            Username.Clear();
             BackToSignIn();
             SignInMessage.Success("Your password is changed. Sign in with the new one.");
         });
         (save.IsDefault, save.MinHeight, save.Margin) = (true, 40, new Thickness(0, 4, 0, 14));
-        foreach (var x in new UIElement[] { Title("Choose a new password"), SecurityFlows.Lead("Both codes are verified. Your email and mobile will be told that the password changed."), first, second, message, save, Back() })
+        foreach (var x in new UIElement[] { Title("Choose a new password"), SecurityFlows.Lead("Your email code is verified. A notice will be sent to your email."), first, second, message, save, Back() })
             form.Children.Add(x);
         ShowExtra(form);
     }
 
-    /// <summary>For someone who lost both their email and mobile: a request that an administrator reviews. It changes nothing by itself.</summary>
+    /// <summary>For someone who lost access to their email: a request that an administrator reviews. It changes nothing by itself.</summary>
     private void RequestRecovery()
     {
         var name = new TextField { Label = "Username", MaxLength = 40, Text = Username.Text };
         var full = new TextField { Label = "Your full name", MaxLength = 100 };
-        var (email, mobile) = (new TextField { Label = "New email", MaxLength = 254 }, new TextField { Label = "New mobile number (India)", MaxLength = 20 });
+        var (email, mobile) = (new TextField { Label = "New email", MaxLength = 254 }, new TextField { Label = "New mobile contact (optional)", MaxLength = 20 });
         var reason = new TextField { Label = "What happened, and how the administrator can reach you", Multiline = true, MaxLength = 500 };
         var message = new Message();
         var form = Ui.Stack();
@@ -163,10 +163,10 @@ public partial class LoginView : UserControl
             var done = false;
             await Ui.Run(form, message, () => { Security.RequestRecovery(input); done = true; }, () => { });
             if (!done) return;
-            ShowExtra(Title("Request sent"), SecurityFlows.Lead("An administrator must confirm who you are, in person or in another way they trust, before anything changes. After they approve it, sign in with your password and verify the new email and mobile with codes. If you have also forgotten your password, the administrator can set a new one."), Back());
+            ShowExtra(Title("Request sent"), SecurityFlows.Lead("An administrator must confirm who you are, in person or in another way they trust, before anything changes. After approval, verify the new email with a code before using the login. If you have also forgotten your password, the administrator can set a new one."), Back());
         });
         (send.IsDefault, send.MinHeight, send.Margin) = (true, 40, new Thickness(0, 4, 0, 14));
-        foreach (var x in new UIElement[] { Title("Account recovery"), SecurityFlows.Lead("If you no longer have your email or your mobile number, ask an administrator to replace them."), name, full, email, mobile, reason, message, send, Back() })
+        foreach (var x in new UIElement[] { Title("Account recovery"), SecurityFlows.Lead("If you no longer have access to your email, ask an administrator to replace it. A mobile number is optional contact information."), name, full, email, mobile, reason, message, send, Back() })
             form.Children.Add(x);
         ShowExtra(form);
     }

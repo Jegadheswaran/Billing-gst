@@ -1,6 +1,6 @@
 # GST Billing
 
-A Windows desktop program for small and medium businesses in India to make GST invoices and keep their records. It runs on its own, with its own database on the computer: no browser, no server and no internet needed, except to send verification codes by email and SMS.
+A Windows desktop program for small and medium businesses in India to make GST invoices and keep their records. It runs on its own, with its own database on the computer: no browser or server is needed. Internet access is needed to send email verification and recovery codes.
 
 ## What it does
 
@@ -9,7 +9,7 @@ A Windows desktop program for small and medium businesses in India to make GST i
 - **Payments:** full and part payments, and what each customer still owes.
 - **Dashboard and reports:** sales, tax and outstanding amounts by period.
 - **Safety:** daily backups, a backup before every upgrade, and restore.
-- **Logins:** Admin or User access for each person, with email and mobile verification codes, password reset and account recovery.
+- **Logins:** Admin or User access for each person, with email verification codes, password reset and account recovery. Mobile numbers are optional contact information.
 
 Each business enters its own name, address, GSTIN, bank details and logo when it sets the program up.
 
@@ -21,5 +21,7 @@ See [docs/BUILD_INSTRUCTIONS.md](docs/BUILD_INSTRUCTIONS.md). In short: put the 
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Design system](docs/DESIGN_SYSTEM.md)
-- [Email and SMS setup](docs/MESSAGING_SETUP.md)
+- [Email setup](docs/MESSAGING_SETUP.md)
 - [Changelog](docs/CHANGELOG.md)
+
+Gmail requires a Google App Password for SMTP (not the normal account password). See the email setup guide for configuration and troubleshooting.

@@ -13,7 +13,7 @@ public sealed class AppPaths
     public string Backups => Path.Combine(Root, "backups");
     public string Invoices => Path.Combine(Root, "invoices");
     public string Logs => Path.Combine(Root, "logs");
-    /// <summary>How email and SMS are sent. Holds no passwords: those come from environment variables it names.</summary>
+    /// <summary>How email is sent. Holds no passwords: those come from the encrypted store or environment variables it names.</summary>
     public string Messaging => Path.Combine(Root, "config", "messaging.json");
 
     public AppPaths(string root)

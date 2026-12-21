@@ -11,7 +11,7 @@ public enum OtpPurpose { Activate, ResetPassword, ConfirmIdentity, NewContact }
 
 public enum CodeState { NotSent, Sent, Failed, Verified, Expired, Locked }
 
-/// <summary>One channel of a verification, as the screen shows it. Never holds the code.</summary>
+/// <summary>Email-code status shown on the verification screen. Never holds the code.</summary>
 public sealed record ChannelStatus(Channel Channel, string Masked, CodeState State, string Note, int SecondsToResend, int AttemptsLeft);
 
 /// <summary>A verification in progress. The token is the only key to it; the database keeps only its hash.</summary>
@@ -20,15 +20,15 @@ public sealed record OtpStatus(string Token, OtpPurpose Purpose, IReadOnlyList<C
     public bool Complete => Channels.Count > 0 && Channels.All(x => x.State == CodeState.Verified);
 }
 
-/// <summary>The password was right, but the login's email and mobile number are not verified yet.</summary>
-public sealed class PendingVerificationException(string token) : BillingException("Verify your email and mobile number to start using this login.")
+/// <summary>The password was right, but the login's email is not verified yet.</summary>
+public sealed class PendingVerificationException(string token) : BillingException("Verify your email to start using this login.")
 {
     public string Token { get; } = token;
 }
 
-public sealed record ContactDetails(string Email, string Mobile, bool EmailVerified, bool MobileVerified, bool AwaitingVerification)
+public sealed record ContactDetails(string Email, string Mobile, bool EmailVerified, bool AwaitingVerification)
 {
-    public bool Verified => EmailVerified && MobileVerified && Email.Length > 0 && Mobile.Length > 0;
+    public bool Verified => EmailVerified && Email.Length > 0;
 }
 
 public sealed record RecoveryRequestInput(string Username, string FullName, string NewEmail, string NewMobile, string Reason);
@@ -37,7 +37,7 @@ public sealed record RecoveryRequest(long Id, string Username, string FullName, 
     string Status, string ReviewedBy, DateTimeOffset? ReviewedAt, string IdentityCheck, string ReviewNote, bool AccountFound);
 
 /// <summary>
-/// Verification by two channels at once: a code to the email and a separate code to the mobile number, both needed.
+/// Verification by email. Mobile numbers remain ordinary contact information.
 /// Codes: 8 random digits, a 5-minute life, one use, 5 wrong tries, a new one after 60 seconds at the earliest (which ends the earlier one),
 /// and at most <see cref="CodesPerHour"/> per channel per hour for each login. Only salted hashes of codes and tokens are stored, and nothing logs a code.
 /// </summary>
@@ -45,64 +45,77 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
 {
     public static readonly TimeSpan CodeLife = TimeSpan.FromMinutes(5), FlowLife = TimeSpan.FromMinutes(15), ResendAfter = TimeSpan.FromSeconds(60);
     public const int MaxAttempts = 5, CodesPerHour = 6, FlowsPerHour = 6, RecoveryRequestsPerDay = 3;
+    private int legacyMobileCodesRetired;
 
-    private const string NoVerifiedContacts =
-        "Codes can be sent only to a login with a verified email and mobile number. Check the username. If you no longer have either, request account recovery.";
+    private const string ResetCodeNote = "If this address is eligible, a code will arrive by email. It expires after five minutes.";
 
     // ---- Starting a verification --------------------------------------------------------------------------------------------------
 
-    /// <summary>Forgot password: codes to the login's verified email and mobile number.</summary>
-    public OtpStatus StartPasswordReset(string username)
+    /// <summary>Forgot password: an email code to the login's verified email.</summary>
+    public OtpStatus StartPasswordReset(string email)
     {
-        RequireReady(Channel.Email, Channel.Sms);
+        RequireReady(Channel.Email);
+        var address = Contacts.Email(email);
         var token = db.Write(connection =>
         {
-            var user = Find(connection, "username = $name", ("$name", username.Trim()));
-            if (user is not { Active: true, Contacts.Verified: true } || user.Contacts.AwaitingVerification) throw new BillingException(NoVerifiedContacts);
+            var user = Find(connection, "email = $email COLLATE NOCASE", ("$email", address));
+            if (user is not { Active: true, Contacts.Verified: true }) return null;
+            if (connection.Scalar<long>("SELECT count(*) FROM otp_flows WHERE user_id = $id AND created_at > $since",
+                    ("$id", user.Id), ("$since", Stamp(db.Clock.GetUtcNow().AddHours(-1)))) >= FlowsPerHour) return null;
             var created = CreateFlow(connection, db, user.Id, OtpPurpose.ResetPassword);
             db.Audit(connection, null, "password reset requested", user.Username);
             return created;
         });
+        if (token is null)
+        {
+            // Keep the same UI path for unknown, ineligible, and rate-limited addresses.
+            token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            return new OtpStatus(token, OtpPurpose.ResetPassword,
+                [new ChannelStatus(Channel.Email, Contacts.Mask(address), CodeState.Sent, ResetCodeNote, (int)ResendAfter.TotalSeconds, MaxAttempts)],
+                db.Clock.GetUtcNow() + FlowLife);
+        }
         return Send(token);
     }
 
-    /// <summary>A signed-in person proves again that they hold both their email and mobile, before a password reset or a contact change.</summary>
+    /// <summary>A signed-in person proves again that they hold their email before a password reset or contact change.</summary>
     public OtpStatus StartIdentityCheck(Session session)
     {
-        RequireReady(Channel.Email, Channel.Sms);
+        session.Require(Permission.ViewRecords);
+        RequireReady(Channel.Email);
         var token = db.Write(connection =>
         {
             var user = Find(connection, "id = $id", ("$id", session.UserId)) ?? throw new BillingException("This login no longer exists.");
-            if (!user.Contacts.Verified) throw new BillingException("Your email and mobile number are not verified yet. Add and verify them first.");
+            if (!user.Contacts.Verified) throw new BillingException("Your email is not verified yet. Add and verify it first.");
             return CreateFlow(connection, db, user.Id, OtpPurpose.ConfirmIdentity);
         });
         return Send(token);
     }
 
     /// <summary>
-    /// Codes to a new email, a new mobile number, or both. With a completed identity check of the current ones, or, for a login that has
-    /// no verified email and mobile yet, with its password.
+    /// Verifies a new email by code. Mobile remains contact information and can be changed after an email identity check,
+    /// or, before email verification, with the account password.
     /// </summary>
     public OtpStatus StartContactChange(Session session, string? identityToken, string? password, string? newEmail, string? newMobile)
     {
+        session.Require(Permission.ViewRecords);
         var email = string.IsNullOrWhiteSpace(newEmail) ? null : Contacts.Email(newEmail);
         var mobile = string.IsNullOrWhiteSpace(newMobile) ? null : Contacts.Mobile(newMobile);
-        RequireReady([.. new[] { (Channel.Email, email), (Channel.Sms, mobile) }.Where(x => x.Item2 is not null).Select(x => x.Item1)]);
+        RequireReady(Channel.Email);
         var token = db.Write(connection =>
         {
             var user = Find(connection, "id = $id", ("$id", session.UserId)) ?? throw new BillingException("This login no longer exists.");
             if (user.Contacts.Verified)
             {
-                if (identityToken is null) throw new BillingException("Verify your current email and mobile number first.");
+                if (identityToken is null) throw new BillingException("Verify your current email first.");
                 Check(connection, identityToken, OtpPurpose.ConfirmIdentity, user.Id, consume: false);
                 if (email == user.Contacts.Email) email = null;
                 if (mobile == user.Contacts.Mobile) mobile = null;
-                if (email is null && mobile is null) throw new BillingException("Enter a new email, a new mobile number, or both.");
+                if (email is null && mobile is null) throw new BillingException("Enter a new email or a new mobile number.");
             }
             else
             {
-                // First email and mobile for a login made before this version: both are needed, with the password.
-                if (email is null || mobile is null) throw new BillingException("Enter both your email and your mobile number.");
+                // First email for a login made before this version: prove the password, then verify the email.
+                if (email is null) throw new BillingException("Enter the email address to verify.");
                 if (!Passwords.Verify(password ?? "", user.PasswordHash))
                 {
                     db.Audit(connection, session, "contact change refused", user.Username, "wrong password");
@@ -118,7 +131,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
     public OtpStatus StartActivation(Session administrator, long userId)
     {
         administrator.Require(Permission.Administer);
-        RequireReady(Channel.Email, Channel.Sms);
+        RequireReady(Channel.Email);
         var token = db.Write(connection =>
         {
             var user = Find(connection, "id = $id", ("$id", userId)) ?? throw new BillingException("This login no longer exists.");
@@ -166,14 +179,14 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
         {
             var flow = Open(connection, token);
             var destination = Destinations(connection, flow).FirstOrDefault(x => x.Channel == channel).Destination
-                ?? throw new BillingException($"This verification does not use the {Contacts.Show(channel).ToLowerInvariant()}.");
+                ?? throw new BillingException("This verification does not use email.");
             var now = db.Clock.GetUtcNow();
             if (connection.Scalar<string>("SELECT max(created_at) FROM otp_codes WHERE flow_hash = $flow AND channel = $channel", ("$flow", flow.Hash), ("$channel", channel.ToString())) is { } last
                 && Parse(last) + ResendAfter is var allowed && allowed > now)
                 throw new BillingException($"You can ask for a new code in {Math.Ceiling((allowed - now).TotalSeconds):0} seconds.");
             if (connection.Scalar<long>("SELECT count(*) FROM otp_codes WHERE user_id = $id AND channel = $channel AND created_at > $since",
                     ("$id", flow.UserId), ("$channel", channel.ToString()), ("$since", Stamp(now.AddHours(-1)))) >= CodesPerHour)
-                throw new BillingException($"Too many codes were sent to this {Contacts.Show(channel).ToLowerInvariant()} in the last hour. Try again later.");
+                throw new BillingException("Too many codes were sent to this email in the last hour. Try again later.");
             connection.Execute("UPDATE otp_codes SET closed_at = $now WHERE flow_hash = $flow AND channel = $channel AND closed_at IS NULL", ("$now", Stamp(now)), ("$flow", flow.Hash), ("$channel", channel.ToString()));
             var code = OneTimeCodes.New();
             var id = connection.Insert("INSERT INTO otp_codes (flow_hash, user_id, channel, destination, code_hash, created_at, expires_at) VALUES ($flow, $user, $channel, $to, $hash, $now, $until)",
@@ -190,7 +203,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
             if (problem.Length == 0) connection.Execute("UPDATE otp_codes SET sent = 1 WHERE id = $id", ("$id", id));
             else connection.Execute("UPDATE otp_codes SET problem = $problem, closed_at = $now WHERE id = $id", ("$problem", problem), ("$now", db.Now), ("$id", id));
             db.Audit(connection, null, problem.Length == 0 ? "code sent" : "code not sent", userId.ToString(CultureInfo.InvariantCulture),
-                $"{purpose}, {Contacts.Show(channel).ToLowerInvariant()} {Contacts.Mask(channel, destination)}{(problem.Length == 0 ? "" : ": " + problem)}");
+                $"{purpose}, email {Contacts.Mask(destination)}{(problem.Length == 0 ? "" : ": " + problem)}");
         });
     }
 
@@ -204,16 +217,15 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
             OtpPurpose.ConfirmIdentity => "confirm it is you",
             _ => "verify your new contact details",
         };
-        return new OutgoingMessage($"{company} verification code",
-            $"{code} is your {company} code to {why}. It expires in {CodeLife.TotalMinutes:0} minutes and works once. Do not share it with anyone. If you did not ask for it, tell your administrator.",
-            code);
+        var text = $"{code} is your {company} code to {why}. It expires in {CodeLife.TotalMinutes:0} minutes and works once. Do not share it with anyone. If you did not ask for it, tell your administrator.";
+        return new OutgoingMessage($"{company} verification code", text, code, Html(company, why, text, code));
     }
 
     /// <summary>Checks one code. A wrong code uses up one of the five tries; the fifth ends the code.</summary>
     public OtpStatus Verify(string token, Channel channel, string typed)
     {
         var digits = OneTimeCodes.Normalise(typed);
-        if (digits.Length != OneTimeCodes.Digits) throw new BillingException($"Enter the {OneTimeCodes.Digits}-digit code from your {Contacts.Show(channel).ToLowerInvariant()}.");
+        if (digits.Length != OneTimeCodes.Digits) throw new BillingException($"Enter the {OneTimeCodes.Digits}-digit code from your email.");
         // A wrong try must be saved, so the outcome leaves the transaction first and is raised afterwards.
         var problem = db.Write(connection =>
         {
@@ -232,11 +244,11 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
                 var attempts = row.Attempts + 1;
                 connection.Execute("UPDATE otp_codes SET attempts = $attempts, closed_at = $closed WHERE id = $id",
                     ("$attempts", attempts), ("$closed", attempts >= MaxAttempts ? Stamp(now) : null), ("$id", row.Id));
-                db.Audit(connection, null, "wrong code", flow.UserId.ToString(CultureInfo.InvariantCulture), $"{flow.Purpose}, {Contacts.Show(channel).ToLowerInvariant()}, try {attempts}");
+                db.Audit(connection, null, "wrong code", flow.UserId.ToString(CultureInfo.InvariantCulture), $"{flow.Purpose}, email, try {attempts}");
                 return attempts >= MaxAttempts ? "Too many wrong codes. That code no longer works: ask for a new one." : $"The code is not correct. {MaxAttempts - attempts} {(MaxAttempts - attempts == 1 ? "try" : "tries")} left.";
             }
             connection.Execute("UPDATE otp_codes SET verified_at = $now, closed_at = $now WHERE id = $id", ("$now", Stamp(now)), ("$id", row.Id));
-            db.Audit(connection, null, "code verified", flow.UserId.ToString(CultureInfo.InvariantCulture), $"{flow.Purpose}, {Contacts.Show(channel).ToLowerInvariant()}");
+            db.Audit(connection, null, "code verified", flow.UserId.ToString(CultureInfo.InvariantCulture), $"{flow.Purpose}, email");
             return null;
         });
         return problem is null ? Status(token) : throw new BillingException(problem);
@@ -244,6 +256,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
 
     public OtpStatus Status(string token)
     {
+        RetireLegacyMobileCodes();
         using var connection = db.Open();
         var flow = Load(connection, token) ?? throw Gone();
         var now = db.Clock.GetUtcNow();
@@ -255,8 +268,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
                 Created = Parse(x.Text("created_at")), Expires = Parse(x.Text("expires_at")), Attempts = x.Number("attempts"), Sent = x.Flag("sent"),
                 Problem = x.Text("problem"), Verified = x.TextOrNull("verified_at") is not null, Closed = x.TextOrNull("closed_at") is not null,
             }, ("$flow", flow.Hash), ("$channel", channel.ToString())).SingleOrDefault();
-            var masked = Contacts.Mask(channel, destination);
-            var service = channel == Channel.Email ? "the mail service" : "the SMS service";
+            var masked = Contacts.Mask(destination);
             var (state, note) = last switch
             {
                 null => (CodeState.NotSent, "No code sent yet"),
@@ -265,7 +277,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
                 { Closed: true, Attempts: >= MaxAttempts } => (CodeState.Locked, "Too many wrong codes. Ask for a new code."),
                 { Closed: true } => (CodeState.Expired, "This code no longer works. Ask for a new code."),
                 var x when x.Expires <= now => (CodeState.Expired, "The code has expired. Ask for a new code."),
-                _ => (CodeState.Sent, $"Code sent to {masked}, accepted by {service}. It expires at {TimeZoneInfo.ConvertTime(last.Expires, db.Clock.LocalTimeZone):HH:mm}."),
+                _ => (CodeState.Sent, $"Code sent to {masked}, accepted by the mail service. It expires at {TimeZoneInfo.ConvertTime(last.Expires, db.Clock.LocalTimeZone):HH:mm}."),
             };
             var wait = last is null ? 0 : Math.Max(0, (int)Math.Ceiling((last.Created + ResendAfter - now).TotalSeconds));
             channels.Add(new ChannelStatus(channel, masked, state, note, state == CodeState.Verified ? 0 : wait, last is null ? MaxAttempts : (int)Math.Max(0, MaxAttempts - last.Attempts)));
@@ -275,18 +287,18 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
 
     // ---- Finishing --------------------------------------------------------------------------------------------------------------------
 
-    /// <summary>Both codes of a new login are verified: it can sign in now.</summary>
+    /// <summary>The new login's email is verified: it can sign in now.</summary>
     /// <returns>The username.</returns>
     public string Activate(string token) => db.Write(connection =>
     {
         var flow = Check(connection, token, OtpPurpose.Activate, null, consume: true);
         var username = connection.Scalar<string>("SELECT username FROM users WHERE id = $id", ("$id", flow.UserId))!;
-        connection.Execute("UPDATE users SET email_verified_at = $now, mobile_verified_at = $now, awaiting_verification = 0 WHERE id = $id", ("$now", db.Now), ("$id", flow.UserId));
-        db.Audit(connection, null, "login verified", username, "email and mobile");
+        connection.Execute("UPDATE users SET email_verified_at = $now, awaiting_verification = 0 WHERE id = $id", ("$now", db.Now), ("$id", flow.UserId));
+        db.Audit(connection, null, "login verified", username, "email");
         return username;
     });
 
-    /// <summary>Forgot password, after both codes. Every other code and verification of the login ends, and its contacts are told.</summary>
+    /// <summary>Forgot password, after the email code. Every other code and verification of the login ends, and its email is told.</summary>
     public void ResetPassword(string token, string newPassword)
     {
         RequirePassword(newPassword);
@@ -294,62 +306,69 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
         {
             var flow = Check(connection, token, OtpPurpose.ResetPassword, null, consume: true);
             SetPassword(connection, flow.UserId, newPassword);
-            db.Audit(connection, null, "password reset", Username(connection, flow.UserId), "with email and mobile codes");
+            db.Audit(connection, null, "password reset", Username(connection, flow.UserId), "with email code");
             return flow.UserId;
         });
+        Session.Invalidate(userId);
         NotifyPasswordChanged(userId);
     }
 
-    /// <summary>Settings, Security: a new password after the person has verified both their email and mobile again.</summary>
+    /// <summary>Settings, Security: a new password after the person has verified their email again.</summary>
     public void ResetOwnPassword(Session session, string identityToken, string newPassword)
     {
+        session.Require(Permission.ViewRecords);
         RequirePassword(newPassword);
         db.Write(connection =>
         {
             Check(connection, identityToken, OtpPurpose.ConfirmIdentity, session.UserId, consume: true);
             SetPassword(connection, session.UserId, newPassword);
-            db.Audit(connection, session, "password reset", session.Username, "with email and mobile codes");
+            db.Audit(connection, session, "password reset", session.Username, "with email code");
         });
         NotifyPasswordChanged(session.UserId);
     }
 
-    /// <summary>Saves the new email and mobile only now, after every code needed has been verified. Both the earlier and the new contacts are told.</summary>
+    /// <summary>Saves changed contact information only after the email code has been verified. Email notices go to earlier verified addresses.</summary>
     public void ChangeContacts(Session session, string? identityToken, string newToken)
     {
+        session.Require(Permission.ViewRecords);
         var (before, after) = db.Write(connection =>
         {
             var user = Find(connection, "id = $id", ("$id", session.UserId)) ?? throw new BillingException("This login no longer exists.");
-            if (user.Contacts.Verified) Check(connection, identityToken ?? throw new BillingException("Verify your current email and mobile number first."), OtpPurpose.ConfirmIdentity, user.Id, consume: true);
+            if (user.Contacts.Verified) Check(connection, identityToken ?? throw new BillingException("Verify your current email first."), OtpPurpose.ConfirmIdentity, user.Id, consume: true);
             var flow = Check(connection, newToken, OtpPurpose.NewContact, user.Id, consume: true);
             var (email, mobile) = (flow.NewEmail ?? user.Contacts.Email, flow.NewMobile ?? user.Contacts.Mobile);
             connection.Execute("""
                 UPDATE users SET email = $email, mobile = $mobile, awaiting_verification = 0,
-                  email_verified_at = CASE WHEN $emailNew THEN $now ELSE email_verified_at END, mobile_verified_at = CASE WHEN $mobileNew THEN $now ELSE mobile_verified_at END
+                  email_verified_at = CASE WHEN $emailNew THEN $now ELSE email_verified_at END,
+                  mobile_verified_at = CASE WHEN $mobileNew THEN NULL ELSE mobile_verified_at END
                 WHERE id = $id
                 """, ("$email", email), ("$mobile", mobile), ("$emailNew", flow.NewEmail is not null), ("$mobileNew", flow.NewMobile is not null), ("$now", db.Now), ("$id", user.Id));
+            EndFlows(connection, user.Id);
             db.Audit(connection, session, "contacts changed", user.Username,
-                $"email {Contacts.Mask(Channel.Email, user.Contacts.Email)} to {Contacts.Mask(Channel.Email, email)}, mobile {Contacts.Mask(Channel.Sms, user.Contacts.Mobile)} to {Contacts.Mask(Channel.Sms, mobile)}");
-            return (user.Contacts, new ContactDetails(email, mobile, true, true, false));
+                $"email {Contacts.Mask(user.Contacts.Email)} to {Contacts.Mask(email)}, mobile contact changed");
+            return (user.Contacts, new ContactDetails(email, mobile, true, false));
         });
-        var text = $"The email and mobile number of your {Company()} login were changed. Email: {Contacts.Mask(Channel.Email, after.Email)}. Mobile: {Contacts.Mask(Channel.Sms, after.Mobile)}. If you did not do this, tell your administrator now.";
+        var text = $"The email or mobile contact information of your {Company()} login was changed. Email: {Contacts.Mask(after.Email)}. If you did not do this, tell your administrator now.";
         Tell(session.UserId, "Your contact details were changed", text, Earlier(before, after));
     }
 
     public ContactDetails ContactsOf(Session session)
     {
+        session.Require(Permission.ViewRecords);
         using var connection = db.Open();
         return (Find(connection, "id = $id", ("$id", session.UserId)) ?? throw new BillingException("This login no longer exists.")).Contacts;
     }
 
     // ---- Account recovery by an administrator ----------------------------------------------------------------------------------------
 
-    /// <summary>For someone who has lost both their email and their mobile number. Nothing changes until an administrator approves it.</summary>
+    /// <summary>For someone who has lost access to their email. Nothing changes until an administrator approves it.</summary>
     public void RequestRecovery(RecoveryRequestInput input)
     {
         var (username, name, reason) = (input.Username.Trim(), input.FullName.Trim(), input.Reason.Trim());
         if (username.Length == 0) throw new BillingException("Enter your username.");
         if (name.Length < 3) throw new BillingException("Enter your full name.");
-        var (email, mobile) = (Contacts.Email(input.NewEmail), Contacts.Mobile(input.NewMobile));
+        var email = Contacts.Email(input.NewEmail);
+        var mobile = string.IsNullOrWhiteSpace(input.NewMobile) ? "" : Contacts.Mobile(input.NewMobile);
         if (reason.Length < 10) throw new BillingException("Say briefly what happened and how the administrator can reach you.");
         var userId = db.Write(connection =>
         {
@@ -364,7 +383,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
             return id;
         });
         if (userId is { } known)
-            Tell(known, "Account recovery was requested", $"Someone asked to recover your {Company()} login and replace its email and mobile number. If it was not you, tell your administrator now. Nothing changes until an administrator approves it.");
+            Tell(known, "Account recovery was requested", $"Someone asked to recover your {Company()} login and replace its email. If it was not you, tell your administrator now. Nothing changes until an administrator approves it.");
     }
 
     public List<RecoveryRequest> RecoveryRequests(Session administrator)
@@ -379,8 +398,8 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
     }
 
     /// <summary>
-    /// After the administrator has confirmed who the person is, outside this program. The login gets the new email and mobile, unverified:
-    /// it cannot sign in until both are verified with codes, so this is never a way around verification.
+    /// After the administrator has confirmed who the person is, outside this program. The login gets the new email and mobile contact;
+    /// the email remains unverified until its owner completes email verification.
     /// </summary>
     public void ApproveRecovery(Session administrator, long requestId, string identityCheck, string note)
     {
@@ -400,10 +419,11 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
             connection.Execute("UPDATE recovery_requests SET status = 'Approved', reviewed_by = $admin, reviewed_at = $now, identity_check = $check, review_note = $note WHERE id = $request",
                 ("$admin", administrator.UserId), ("$now", db.Now), ("$check", check), ("$note", note.Trim()), ("$request", requestId));
             db.Audit(connection, administrator, "recovery approved", user.Username,
-                $"request {requestId}; email {Contacts.Mask(Channel.Email, user.Contacts.Email)} to {Contacts.Mask(Channel.Email, request.NewEmail)}, mobile {Contacts.Mask(Channel.Sms, user.Contacts.Mobile)} to {Contacts.Mask(Channel.Sms, request.NewMobile)}; identity checked: {check}");
-            return (id, user.Contacts, new ContactDetails(request.NewEmail, request.NewMobile, false, false, true));
+                $"request {requestId}; email {Contacts.Mask(user.Contacts.Email)} to {Contacts.Mask(request.NewEmail)}; mobile contact replaced; identity checked: {check}");
+            return (id, user.Contacts, new ContactDetails(request.NewEmail, request.NewMobile, false, true));
         });
-        // Only the earlier contacts are told: the new ones are not verified yet.
+        Session.Invalidate(userId);
+        // Only the earlier email is told: the new email is not verified yet.
         Tell(userId, "Your contact details were replaced", $"An administrator approved a recovery request for your {Company()} login and replaced its email and mobile number. If you did not ask for this, tell your administrator now.",
             Earlier(before, after), verifiedOnly: false, onlyExtra: true);
     }
@@ -433,7 +453,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
     public void NotifyPasswordChanged(long userId) =>
         Tell(userId, "Your password was changed", $"The password of your {Company()} login was changed on {TimeZoneInfo.ConvertTime(db.Clock.GetUtcNow(), db.Clock.LocalTimeZone):dd-MM-yyyy 'at' HH:mm}. If you did not do this, tell your administrator now.");
 
-    /// <summary>Sends a notice to the login's verified email and mobile, and to any earlier ones given. Never stops the work it reports on: a failure is recorded in the audit log.</summary>
+    /// <summary>Sends a notice to the login's verified email and any earlier verified email given. Never stops the work it reports on.</summary>
     public void Tell(long userId, string subject, string text, IEnumerable<(Channel Channel, string Destination)>? also = null, bool verifiedOnly = true, bool onlyExtra = false)
     {
         var targets = new List<(Channel, string)>();
@@ -443,16 +463,15 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
             if (Find(connection, "id = $id", ("$id", userId)) is { } user)
             {
                 if (user.Contacts.Email.Length > 0 && (user.Contacts.EmailVerified || !verifiedOnly)) targets.Add((Channel.Email, user.Contacts.Email));
-                if (user.Contacts.Mobile.Length > 0 && (user.Contacts.MobileVerified || !verifiedOnly)) targets.Add((Channel.Sms, user.Contacts.Mobile));
             }
         }
         targets.AddRange(also ?? []);
         foreach (var (channel, destination) in targets.Distinct())
         {
-            try { messenger.Send(channel, destination, new OutgoingMessage($"{Company()}: {subject}", text)); }
+            try { messenger.Send(channel, destination, new OutgoingMessage($"{Company()}: {subject}", text, Html: Html(Company(), subject, text))); }
             catch (DeliveryException problem)
             {
-                try { db.Write(connection => db.Audit(connection, null, "notice not sent", userId.ToString(CultureInfo.InvariantCulture), $"{subject}, {Contacts.Show(channel).ToLowerInvariant()} {Contacts.Mask(channel, destination)}: {problem.Message}")); }
+                try { db.Write(connection => db.Audit(connection, null, "notice not sent", userId.ToString(CultureInfo.InvariantCulture), $"{subject}, email {Contacts.Mask(destination)}: {problem.Message}")); }
                 catch (SqliteException) { } // the notice is a courtesy; the change itself is saved
             }
         }
@@ -462,7 +481,6 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
     private static IEnumerable<(Channel, string)> Earlier(ContactDetails before, ContactDetails after)
     {
         if (before.EmailVerified && before.Email.Length > 0 && before.Email != after.Email) yield return (Channel.Email, before.Email);
-        if (before.MobileVerified && before.Mobile.Length > 0 && before.Mobile != after.Mobile) yield return (Channel.Sms, before.Mobile);
     }
 
     // ---- Shared ---------------------------------------------------------------------------------------------------------------------
@@ -472,7 +490,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
 
     private static UserRow? Find(SqliteConnection connection, string where, params (string, object?)[] values) =>
         connection.Query($"SELECT * FROM users WHERE {where}", x => new UserRow(x.Number("id"), x.Text("username"), x.Text("password_hash"), x.Flag("active"),
-            new ContactDetails(x.Text("email"), x.Text("mobile"), x.TextOrNull("email_verified_at") is not null, x.TextOrNull("mobile_verified_at") is not null, x.Flag("awaiting_verification"))), values).SingleOrDefault();
+            new ContactDetails(x.Text("email"), x.Text("mobile"), x.TextOrNull("email_verified_at") is not null, x.Flag("awaiting_verification"))), values).SingleOrDefault();
 
     private static string Username(SqliteConnection connection, long id) => connection.Scalar<string>("SELECT username FROM users WHERE id = $id", ("$id", id)) ?? id.ToString(CultureInfo.InvariantCulture);
 
@@ -495,7 +513,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
         if (flow.Purpose != purpose || (userId is { } id && flow.UserId != id)) throw Gone();
         foreach (var (channel, _) in Destinations(connection, flow))
             if (connection.Scalar<long>("SELECT count(*) FROM otp_codes WHERE flow_hash = $flow AND channel = $channel AND verified_at IS NOT NULL", ("$flow", flow.Hash), ("$channel", channel.ToString())) == 0)
-                throw new BillingException($"Verify the code sent to your {Contacts.Show(channel).ToLowerInvariant()} first.");
+                throw new BillingException("Verify the code sent to your email first.");
         if (!consume) return flow;
         var now = db.Now;
         connection.Execute("UPDATE otp_flows SET used_at = $now WHERE token_hash = $hash", ("$now", now), ("$hash", flow.Hash));
@@ -503,13 +521,13 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
         return flow;
     }
 
-    /// <summary>Where each code of a verification goes: the login's own email and mobile, or the new ones being verified.</summary>
+    /// <summary>Where the email code goes: the login's email, or the new address being verified. Legacy flows without a new email use the current email.</summary>
     private static List<(Channel Channel, string Destination)> Destinations(SqliteConnection connection, FlowRow flow)
     {
-        if (flow.Purpose == OtpPurpose.NewContact)
-            return [.. new[] { (Channel.Email, flow.NewEmail), (Channel.Sms, flow.NewMobile) }.Where(x => x.Item2 is not null).Select(x => (x.Item1, x.Item2!))];
         var user = Find(connection, "id = $id", ("$id", flow.UserId)) ?? throw Gone();
-        return [(Channel.Email, user.Contacts.Email), (Channel.Sms, user.Contacts.Mobile)];
+        if (flow.Purpose == OtpPurpose.NewContact)
+            return (flow.NewEmail ?? user.Contacts.Email) is { Length: > 0 } email ? [(Channel.Email, email)] : [];
+        return user.Contacts.Email.Length > 0 ? [(Channel.Email, user.Contacts.Email)] : [];
     }
 
     private void SetPassword(SqliteConnection connection, long userId, string password)
@@ -518,8 +536,18 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
         EndFlows(connection, userId);
     }
 
+    /// <summary>Closes obsolete mobile-code records without touching their flows, email codes, recovery requests, or audit history.</summary>
+    private void RetireLegacyMobileCodes()
+    {
+        if (System.Threading.Interlocked.Exchange(ref legacyMobileCodesRetired, 1) != 0) return;
+        db.Write(connection => connection.Execute("UPDATE otp_codes SET closed_at = $now WHERE channel = 'Sms' AND closed_at IS NULL", ("$now", db.Now)));
+    }
+
     /// <summary>Ends every unfinished verification and code of the login.</summary>
     private void EndFlows(SqliteConnection connection, long userId)
+        => CloseFlows(connection, db, userId);
+
+    internal static void CloseFlows(SqliteConnection connection, Database db, long userId)
     {
         var now = db.Now;
         connection.Execute("UPDATE otp_codes SET closed_at = $now WHERE user_id = $id AND closed_at IS NULL", ("$now", now), ("$id", userId));
@@ -532,13 +560,23 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
         catch (BillingException) { return "GST Billing"; }
     }
 
+    private static string Html(string company, string purpose, string text, string? code = null)
+    {
+        var safeCompany = System.Net.WebUtility.HtmlEncode(company);
+        var safePurpose = System.Net.WebUtility.HtmlEncode(purpose);
+        var safeText = System.Net.WebUtility.HtmlEncode(text).Replace("\n", "<br>", StringComparison.Ordinal);
+        var codeBlock = code is null ? "" : $"<div style=\"margin:24px 0;padding:18px;text-align:center;background:#f2f5fb;border-radius:8px;font-size:30px;font-weight:700;letter-spacing:7px;color:#172b4d\">{System.Net.WebUtility.HtmlEncode(code)}</div>";
+        var codeNotice = code is null ? "" : "<p style=\"font-size:13px;color:#58677a\">This code expires in five minutes. Never share it with anyone.</p>";
+        return $"<!doctype html><html><body style=\"margin:0;background:#f5f7fa;font-family:Segoe UI,Arial,sans-serif;color:#26364a\"><div style=\"max-width:560px;margin:32px auto;padding:28px;background:#fff;border:1px solid #e2e7ef;border-radius:12px\"><div style=\"color:#172b4d;font-size:20px;font-weight:700\">{safeCompany}</div><div style=\"height:3px;background:#d5a93a;margin:16px 0 22px\"></div><h2 style=\"font-size:20px\">{safePurpose}</h2><p style=\"line-height:1.6\">{safeText}</p>{codeBlock}{codeNotice}</div></body></html>";
+    }
+
     /// <summary>
-    /// Stops before anything is made or counted when email or SMS is not set up, so nobody waits for a code that cannot come.
+    /// Stops before anything is made or counted when the email service is not set up, so nobody waits for a code that cannot come.
     /// </summary>
     private void RequireReady(params Channel[] channels)
     {
         var problems = channels.Distinct().Select(messenger.WhyNotReady).OfType<string>().Distinct().ToList();
-        if (problems.Count > 0) throw new BillingException("Codes cannot be sent yet. " + string.Join(" ", problems) + " Ask an administrator.");
+        if (problems.Count > 0) throw new BillingException("Email codes cannot be sent yet. " + string.Join(" ", problems) + " Ask an administrator.");
     }
 
     private static void RequirePassword(string password)

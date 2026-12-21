@@ -13,7 +13,7 @@ public partial class App : Application
     private Mutex? instance;
 
     public static Database Db { get; private set; } = null!;
-    /// <summary>Email and SMS, set up in config\messaging.json in the data folder.</summary>
+    /// <summary>Email delivery, set up in config\messaging.json in the data folder.</summary>
     public static IMessenger Messenger { get; private set; } = null!;
 
     protected override void OnStartup(StartupEventArgs e)

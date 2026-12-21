@@ -210,7 +210,7 @@ public sealed class Customers(Database db)
         using var connection = db.Open();
         return connection.Query("""
             SELECT * FROM customers WHERE (active = 1 OR $all)
-              AND (name LIKE $text ESCAPE '\' OR phone LIKE $text ESCAPE '\' OR gstin LIKE $text ESCAPE '\' OR address LIKE $text ESCAPE '\')
+              AND (name LIKE $text ESCAPE '\' OR phone LIKE $text ESCAPE '\' OR email LIKE $text ESCAPE '\' OR gstin LIKE $text ESCAPE '\' OR address LIKE $text ESCAPE '\')
             ORDER BY name COLLATE NOCASE LIMIT $limit
             """, Map, ("$all", includeInactive), ("$text", SqliteExtensions.LikePattern(text)), ("$limit", limit));
     }

@@ -149,27 +149,27 @@ public sealed class UsersView : UserControl
             if (Dialog.Show($"New password for {user.DisplayName}", "Set password", [password], () => { var chosen = password.Password; return () => users.SetPassword(session, user.Id, null, chosen); }, 440))
                 message.Success($"{user.DisplayName} has a new password");
         }
-        static string Reach(UserRecord x) => x.ContactsVerified ? "Verified" : x.AwaitingVerification ? "Waiting" : "Not added";
+        static string Reach(UserRecord x) => x.EmailVerified ? "Verified" : x.AwaitingVerification ? "Waiting" : x.Email.Length > 0 ? "Unverified" : "Not added";
         table = new Table<UserRecord>("People who can sign in", NewPassword, [new("Name", 0, x => x.DisplayName, Strong: true), new("Username", 150, x => x.Username), new("Access", 100, x => Access(x.Role)),
-            new("Email and mobile", 140, Reach, Build: x => Ui.Tag(x.ContactsVerified ? "Active" : "Part paid", Reach(x))), new("Sign-in", 90, x => x.Active ? "On" : "Off", Build: x => Ui.Tag(x.Active ? "Active" : "Off"))]);
+            new("Email", 140, Reach, Build: x => Ui.Tag(x.EmailVerified ? "Active" : "Part paid", Reach(x))), new("Sign-in", 90, x => x.Active ? "On" : "Off", Build: x => Ui.Tag(x.Active ? "Active" : "Off"))]);
         table.MaxHeight = 420;
         var add = Ui.Button("Add person", "Primary", () =>
         {
             var (name, username, password) = (new TextField { Label = "Name", MaxLength = 60 }, new TextField { Label = "Username", MaxLength = 40 }, new PasswordField { Label = "Password, at least 8 characters" });
-            var (email, mobile) = (new TextField { Label = "Email", MaxLength = 254 }, new TextField { Label = "Mobile number (India)", MaxLength = 20 });
+            var (email, mobile) = (new TextField { Label = "Email", MaxLength = 254 }, new TextField { Label = "Mobile contact (optional)", MaxLength = 20 });
             var access = AccessChoice(Role.Billing);
-            var note = Ui.Text("The login works after a code to this email and a code to this mobile are both verified.", "Small", below: 12);
+            var note = Ui.Text("The login works after a code to this email is verified. Mobile is optional contact information.", "Small", below: 12);
             note.TextWrapping = TextWrapping.Wrap;
             long id = 0;
             if (!Dialog.Show("Add person", "Add person", [name, username, password, email, mobile, access, note], () =>
                 {
-                    if (email.Text.Trim().Length == 0 || mobile.Text.Trim().Length == 0) throw new BillingException("Enter the email and the mobile number. Both are verified with codes.");
+                    if (email.Text.Trim().Length == 0) throw new BillingException("Enter an email address. It must be verified before this login can be used.");
                     var user = new NewUser(username.Text, name.Text, (Role)access.Value!, password.Password, email.Text, mobile.Text);
                     return () => id = users.Add(session, user);
                 }, 460)) return;
             Load();
             var shown = name.Text.Trim().Length > 0 ? name.Text.Trim() : username.Text.Trim();
-            message.Success(SecurityFlows.VerifyNewLogin(session, id, shown) ? $"{shown} is verified and can sign in now" : $"{shown} is added. They verify their email and mobile when they first sign in.");
+            message.Success(SecurityFlows.VerifyNewLogin(session, id, shown) ? $"{shown} is verified and can sign in now" : $"{shown} is added. They verify their email when they first sign in.");
             Load();
         });
         var toggle = Ui.Button("Turn sign-in on or off", "Secondary", () => With(x =>

@@ -4,7 +4,7 @@ using System.Security.Cryptography;
 namespace Billing.Core;
 
 /// <summary>The two ways a person is reached: their email and their Indian mobile number.</summary>
-public enum Channel { Email, Sms }
+public enum Channel { Email }
 
 public static class Contacts
 {
@@ -31,17 +31,14 @@ public static class Contacts
     }
 
     /// <summary>Shown on screen, so a code is never sent to a place the person cannot recognise, and the full address is not repeated.</summary>
-    public static string Mask(Channel channel, string destination)
+    public static string Mask(string destination)
     {
         if (destination.Length == 0) return "Not given";
-        if (channel == Channel.Sms) return destination.Length >= 4 ? $"+91 ••••• •{destination[^4..]}" : "•••";
         var at = destination.IndexOf('@');
         if (at <= 0) return "•••";
         var name = destination[..at];
         return $"{name[0]}{new string('•', Math.Clamp(name.Length - 1, 2, 6))}{destination[at..]}";
     }
-
-    public static string Show(Channel channel) => channel == Channel.Email ? "Email" : "Mobile";
 }
 
 /// <summary>One-time codes. Eight digits from the system's secure random source; only a salted, slow hash is kept.</summary>

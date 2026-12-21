@@ -106,6 +106,7 @@ public sealed class SuggestBox : StackPanel
     }
 
     private readonly ListBox list = new() { MaxHeight = 260, BorderThickness = new Thickness(0), Focusable = false };
+    private readonly TextBlock emptyState = new() { Text = "No matching records", Style = Ui.Style("Small"), Margin = new Thickness(12, 10, 12, 11), TextWrapping = TextWrapping.Wrap };
     private readonly Popup popup;
     private readonly Func<string, IEnumerable<(object, string, string)>> source;
     private readonly bool dropdown;
@@ -135,10 +136,13 @@ public sealed class SuggestBox : StackPanel
         AutomationProperties.SetName(Box, label);
         AutomationProperties.SetName(list, "Suggestions");
         list.ItemTemplate = Ui.SuggestionTemplate;
+        var results = new Grid();
+        results.Children.Add(list);
+        results.Children.Add(emptyState);
         popup = new Popup
         {
             PlacementTarget = Box, StaysOpen = true, AllowsTransparency = true, Focusable = false,
-            Child = new Border { Background = Brushes.White, BorderBrush = Ui.Brush("Line"), BorderThickness = new Thickness(1), MinWidth = 300, MaxWidth = 520, Child = list },
+            Child = new Border { Background = Brushes.White, BorderBrush = Ui.Brush("Line"), BorderThickness = new Thickness(1), MinWidth = 300, MaxWidth = 520, Child = results },
         };
         Children.Add(popup);
         Box.TextChanged += (_, _) => { if (!quiet && IsLoaded) Offer(); };
@@ -151,9 +155,14 @@ public sealed class SuggestBox : StackPanel
         };
         Box.LostKeyboardFocus += (_, _) => popup.IsOpen = false;
         Unloaded += (_, _) => popup.IsOpen = false;
-        list.PreviewMouseLeftButtonUp += (_, e) =>
+        list.PreviewMouseLeftButtonDown += (_, e) =>
         {
-            if (ItemsControl.ContainerFromElement(list, (DependencyObject)e.OriginalSource) is ListBoxItem { Content: Match match }) Choose(match);
+            if (ItemsControl.ContainerFromElement(list, (DependencyObject)e.OriginalSource) is ListBoxItem { Content: Match match })
+            {
+                // Select before the click can move focus away from the text box and close the popup.
+                Choose(match);
+                e.Handled = true;
+            }
         };
     }
 
@@ -170,8 +179,9 @@ public sealed class SuggestBox : StackPanel
         var matches = source(all ? "" : Box.Text.Trim()).Take(dropdown ? 500 : 30).Select(x => new Match(x.Item1, x.Item2, x.Item3)).ToList();
         list.ItemsSource = matches;
         list.SelectedIndex = dropdown && !all && matches.Count > 0 && Box.Text.Trim().Length > 0 ? 0 : -1;
+        emptyState.Visibility = matches.Count == 0 && dropdown ? Visibility.Visible : Visibility.Collapsed;
         if (dropdown) ((Border)popup.Child).MinWidth = Math.Max(300, Box.ActualWidth);
-        popup.IsOpen = matches.Count > 0 && Box.IsKeyboardFocused;
+        popup.IsOpen = Box.IsKeyboardFocused && (matches.Count > 0 || dropdown);
     }
 
     /// <summary>True while the typed text matches nothing in the list.</summary>
@@ -184,6 +194,7 @@ public sealed class SuggestBox : StackPanel
         switch (e.Key)
         {
             case Key.Down or Key.Up:
+                if (list.Items.Count == 0) { e.Handled = true; break; }
                 list.SelectedIndex = Math.Clamp(list.SelectedIndex + (e.Key == Key.Down ? 1 : -1), 0, list.Items.Count - 1);
                 list.ScrollIntoView(list.SelectedItem);
                 e.Handled = true;

@@ -240,7 +240,7 @@ public sealed class InvoiceEditor : UserControl, IUnsaved, IWide
         var session = home.Session;
         units = RecordForms.Units(session);
         var customers = new Customers(App.Db);
-        customerBox = new SuggestBox("Choose customer", text => customers.Search(session, text, limit: 300).Select(x => ((object)x, x.Name, string.Join("   ", new[] { x.Phone, x.Gstin, x.Address.ReplaceLineEndings(" ") }.Where(y => y.Length > 0)))), dropdown: true);
+        customerBox = new SuggestBox("Choose customer", text => customers.Search(session, text, limit: 300).Select(x => ((object)x, x.Name, string.Join("   ", new[] { x.Phone, x.Email, x.Gstin, x.Address.ReplaceLineEndings(" ") }.Where(y => y.Length > 0)))), dropdown: true);
         customerBox.Chosen += x => { Pick((Customer)x); itemBox!.Box.Focus(); };
         customerBox.Box.TextChanged += (_, _) => { if (this.customer is not null && customerBox.Text != this.customer.Name) { this.customer = null; Describe(); } Touch(); };
         (customerBox.Box.FontSize, customerBox.Box.Height) = (15, 42);
@@ -398,7 +398,6 @@ public sealed class InvoiceEditor : UserControl, IUnsaved, IWide
         Count();
         ready = true;
         Recalculate();
-        Loaded += (_, _) => Dispatcher.BeginInvoke(() => { if (this.customer is null) customerBox.Box.Focus(); else itemBox.Box.Focus(); }, DispatcherPriority.Input);
     }
 
     private static StackPanel Heading(string step, string title, string? note)

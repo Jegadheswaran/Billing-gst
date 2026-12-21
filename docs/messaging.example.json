@@ -1,5 +1,6 @@
 {
-  // Copy to config\messaging.json in the data folder. No passwords or keys here: only the names of the environment variables that hold them.
+  // Copy to config\messaging.json in the data folder. Never put passwords or keys here.
+  // Gmail: smtp.gmail.com, port 587, useTls true, full Gmail username, Google App Password stored in the DPAPI secret store.
   "email": {
     "provider": "Smtp",
     "host": "smtp.example.com",
@@ -8,18 +9,16 @@
     "username": "billing@example.com",
     "passwordVariable": "BILLING_SMTP_PASSWORD",
     "from": "billing@example.com",
-    "fromName": "Your Business Name"
-  },
-  "sms": {
+    "fromName": "Your Business Name",
+    // Optional alternative for an HTTPS transactional email API: set provider to "Http".
     "http": {
-      // The shape of an MSG91 flow request. Check every field against your provider's current API documentation.
-      "url": "https://control.msg91.com/api/v5/flow",
+      "url": "https://api.example.invalid/send-email",
       "method": "POST",
-      "headers": { "authkey": "{secret}" },
+      "headers": { "Authorization": "Bearer {secret}" },
       "contentType": "application/json",
-      "body": "{\"template_id\":\"YOUR_DLT_TEMPLATE_ID\",\"short_url\":\"0\",\"recipients\":[{\"mobiles\":\"{mobile91}\",\"otp\":\"{code}\"}]}",
-      "secretVariable": "BILLING_SMS_KEY",
-      "successContains": "success"
+      "body": "{\"to\":\"{to}\",\"subject\":\"{subject}\",\"text\":\"{text}\"}",
+      "secretVariable": "BILLING_EMAIL_API_KEY",
+      "successContains": "accepted"
     }
   }
 }

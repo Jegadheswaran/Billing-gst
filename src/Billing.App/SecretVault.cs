@@ -6,12 +6,13 @@ using System.Text.Json;
 namespace Billing.App;
 
 /// <summary>
-/// The Gmail app password and the MSG91 key, entered in Settings. Kept in config\messaging.secrets.json beside the settings,
+/// Email provider credentials, entered in Settings. Kept in config\messaging.secrets.json beside the settings,
 /// encrypted by Windows for the signed-in Windows user (DPAPI): only that Windows account on this computer can read them.
 /// Never in the database, its backups, the settings file or the source code, and never shown again once saved.
 /// </summary>
 public static class SecretVault
 {
+    // Keep the original DPAPI entropy so saved Gmail credentials remain readable after SMS support is removed.
     private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("GST Billing: email and SMS secrets");
     private static string File => Path.Combine(Path.GetDirectoryName(App.Db.Paths.Messaging)!, "messaging.secrets.json");
 

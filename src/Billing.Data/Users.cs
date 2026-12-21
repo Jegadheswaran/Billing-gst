@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Collections.Concurrent;
 using Billing.Core;
 using Microsoft.Data.Sqlite;
 
@@ -7,21 +8,27 @@ namespace Billing.Data;
 /// <summary>A signed-in user. Every change in the database asks this object for permission.</summary>
 public sealed record Session(long UserId, string Username, string DisplayName, Role Role)
 {
+    private static readonly ConcurrentDictionary<long, long> Versions = new();
+    private readonly long version = Versions.GetOrAdd(UserId, 0);
+
     public void Require(Permission permission)
     {
+        if (version != Versions.GetOrAdd(UserId, 0)) throw new LoginException("This login session has ended. Sign in again.");
         if (!Role.Allows(permission)) throw new PermissionException();
     }
+
+    public static void Invalidate(long userId) => Versions.AddOrUpdate(userId, 1, (_, current) => current + 1);
 }
 
 public sealed class PermissionException() : BillingException("Your login does not allow this. Ask an administrator.");
 public sealed class LoginException(string message) : BillingException(message);
 
-public sealed record UserRecord(long Id, string Username, string DisplayName, Role Role, bool Active, string Email = "", string Mobile = "", bool ContactsVerified = false, bool AwaitingVerification = false);
+public sealed record UserRecord(long Id, string Username, string DisplayName, Role Role, bool Active, string Email = "", string Mobile = "", bool EmailVerified = false, bool AwaitingVerification = false);
 
-/// <summary>With an email and a mobile number, the login cannot sign in until both are verified with codes.</summary>
+/// <summary>A login that has an email cannot sign in until that email is verified by code.</summary>
 public sealed record NewUser(string Username, string DisplayName, Role Role, string Password, string Email = "", string Mobile = "");
 
-/// <param name="messenger">Tells people by email and SMS when their password changes. Without one, nobody is told.</param>
+/// <param name="messenger">Tells people by email when their password changes. Without one, nobody is told.</param>
 public sealed class Users(Database db, IMessenger? messenger = null)
 {
     private const int AttemptsBeforeLock = 5;
@@ -38,7 +45,7 @@ public sealed class Users(Database db, IMessenger? messenger = null)
         db.Create(connection =>
         {
             CompanyStore.Save(connection, details);
-            var id = Add(connection, new NewUser(username, displayName, Role.Administrator, password));
+            var id = Add(connection, new NewUser(username, displayName, Role.Administrator, password), requireEmail: false);
             connection.Execute("UPDATE users SET recovery_hash = $hash WHERE id = $id", ("$hash", HashCode(code)), ("$id", id));
             db.Audit(connection, null, "setup", username.Trim());
         });
@@ -54,7 +61,7 @@ public sealed class Users(Database db, IMessenger? messenger = null)
             {
                 Session = new Session(x.Number("id"), x.Text("username"), x.Text("display_name"), x.Choice<Role>("role")),
                 Hash = x.Text("password_hash"), Active = x.Flag("active"), Failed = x.Number("failed_attempts"), Locked = x.TextOrNull("locked_until"),
-                Awaiting = x.Flag("awaiting_verification"), Reachable = x.Text("email").Length > 0 && x.Text("mobile").Length > 0,
+                Awaiting = x.Flag("awaiting_verification"), Email = x.Text("email"), EmailVerified = x.TextOrNull("email_verified_at") is not null,
             }, ("$name", username.Trim())).SingleOrDefault();
 
             var now = db.Clock.GetUtcNow();
@@ -74,10 +81,10 @@ public sealed class Users(Database db, IMessenger? messenger = null)
             }
             if (!row.Active) return (null, "This login has been turned off. Ask an administrator.", null);
             connection.Execute("UPDATE users SET failed_attempts = 0, locked_until = NULL WHERE id = $id", ("$id", row.Session.UserId));
-            if (row.Awaiting)
+            if ((row.Email.Length > 0 && !row.EmailVerified) || (row.Awaiting && row.Email.Length == 0))
             {
-                // The password was right, but the email and mobile number still need their codes. No session until then.
-                if (!row.Reachable) return (null, "This login has no email or mobile number to verify. Ask an administrator.", null);
+                // The password was right, but an email that is present still needs its code. No session until then.
+                if (row.Email.Length == 0) return (null, "This login needs an email address. Ask an administrator.", null);
                 db.Audit(connection, null, "sign-in awaiting verification", row.Session.Username);
                 return (null, "", AccountSecurity.CreateFlow(connection, db, row.Session.UserId, OtpPurpose.Activate));
             }
@@ -105,10 +112,12 @@ public sealed class Users(Database db, IMessenger? messenger = null)
             }
             connection.Execute("UPDATE users SET password_hash = $hash, recovery_hash = $recovery, failed_attempts = 0, locked_until = NULL WHERE id = $id",
                 ("$hash", Passwords.Hash(newPassword)), ("$recovery", HashCode(replacement)), ("$id", row.Id));
+            AccountSecurity.CloseFlows(connection, db, row.Id);
             db.Audit(connection, null, "password recovered", username.Trim());
             return row.Id;
         });
         if (recovered is not { } id) throw new LoginException("The username or recovery code is not correct.");
+        Session.Invalidate(id);
         Told(id);
         return replacement;
     }
@@ -119,7 +128,7 @@ public sealed class Users(Database db, IMessenger? messenger = null)
         using var connection = db.Open();
         return connection.Query("SELECT * FROM users WHERE deleted_at IS NULL ORDER BY username", x => new UserRecord(
             x.Number("id"), x.Text("username"), x.Text("display_name"), x.Choice<Role>("role"), x.Flag("active"), x.Text("email"), x.Text("mobile"),
-            x.TextOrNull("email_verified_at") is not null && x.TextOrNull("mobile_verified_at") is not null, x.Flag("awaiting_verification")));
+            x.TextOrNull("email_verified_at") is not null, x.Flag("awaiting_verification")));
     }
 
     public long Add(Session session, NewUser user)
@@ -136,6 +145,8 @@ public sealed class Users(Database db, IMessenger? messenger = null)
     public void Change(Session session, long id, Role role, bool active)
     {
         session.Require(Permission.Administer);
+        if (id == session.UserId && (role != session.Role || !active))
+            throw new BillingException("You cannot change your own access. Ask another administrator.");
         db.Write(connection =>
         {
             if (connection.Execute("UPDATE users SET role = $role, active = $active WHERE id = $id AND deleted_at IS NULL", ("$role", role), ("$active", active), ("$id", id)) == 0)
@@ -144,6 +155,7 @@ public sealed class Users(Database db, IMessenger? messenger = null)
                 throw new BillingException("At least one administrator must stay active.");
             db.Audit(connection, session, "user changed", id.ToString(), $"{role}, {(active ? "active" : "off")}");
         });
+        if (id != session.UserId) Session.Invalidate(id);
     }
 
     /// <summary>
@@ -171,12 +183,14 @@ public sealed class Users(Database db, IMessenger? messenger = null)
                 throw new BillingException("At least one administrator must stay. Make someone else an admin first.");
             db.Audit(connection, session, "user deleted", user.Name, $"{user.Role}; {invoices} invoice(s) kept");
         });
+        Session.Invalidate(id);
     }
 
     /// <summary>Users change their own password with the current one. Administrators may set another user's.</summary>
     public void SetPassword(Session session, long id, string? currentPassword, string newPassword)
     {
         RequirePassword(newPassword);
+        session.Require(Permission.ViewRecords);
         if (id != session.UserId) session.Require(Permission.Administer);
         db.Write(connection =>
         {
@@ -184,8 +198,10 @@ public sealed class Users(Database db, IMessenger? messenger = null)
             if (id == session.UserId && !Passwords.Verify(currentPassword ?? "", stored)) throw new BillingException("The current password is not correct.");
             connection.Execute("UPDATE users SET password_hash = $hash, failed_attempts = 0, locked_until = NULL WHERE id = $id",
                 ("$hash", Passwords.Hash(newPassword)), ("$id", id));
+            AccountSecurity.CloseFlows(connection, db, id);
             db.Audit(connection, session, "password changed", id.ToString());
         });
+        if (id != session.UserId) Session.Invalidate(id);
         Told(id);
     }
 
@@ -194,19 +210,22 @@ public sealed class Users(Database db, IMessenger? messenger = null)
         if (messenger is not null) new AccountSecurity(db, messenger).NotifyPasswordChanged(id);
     }
 
-    private long Add(SqliteConnection connection, NewUser user)
+    private long Add(SqliteConnection connection, NewUser user, bool requireEmail = true)
     {
         var name = user.Username.Trim();
         if (name.Length is < 3 or > 40) throw new BillingException("A username needs 3 to 40 characters.");
+        if (requireEmail && string.IsNullOrWhiteSpace(user.Email)) throw new BillingException("Enter an email address. It must be verified before this login can be used.");
         RequirePassword(user.Password);
         if (connection.Scalar<long>("SELECT count(*) FROM users WHERE username = $name", ("$name", name)) > 0)
             throw new BillingException($"The username {name} is already in use.");
-        // Given an email or a mobile number, both are needed, and the login waits for both to be verified with codes.
-        var contacts = user.Email.Trim().Length > 0 || user.Mobile.Trim().Length > 0;
-        var (email, mobile) = contacts ? (Contacts.Email(user.Email), Contacts.Mobile(user.Mobile)) : ("", "");
+        // Email is needed for OTP verification. A mobile number is optional contact information only.
+        var email = user.Email.Trim().Length > 0 ? Contacts.Email(user.Email) : "";
+        var mobile = user.Mobile.Trim().Length > 0 ? Contacts.Mobile(user.Mobile) : "";
+        if (mobile.Length > 0 && email.Length == 0) throw new BillingException("Enter an email address. Mobile numbers are contact information and cannot verify a login.");
+        var awaiting = email.Length > 0;
         return connection.Insert("INSERT INTO users (username, display_name, role, password_hash, created_at, email, mobile, awaiting_verification) VALUES ($name, $display, $role, $hash, $now, $email, $mobile, $awaiting)",
             ("$name", name), ("$display", user.DisplayName.Trim() is { Length: > 0 } display ? display : name), ("$role", user.Role),
-            ("$hash", Passwords.Hash(user.Password)), ("$now", db.Now), ("$email", email), ("$mobile", mobile), ("$awaiting", contacts));
+            ("$hash", Passwords.Hash(user.Password)), ("$now", db.Now), ("$email", email), ("$mobile", mobile), ("$awaiting", awaiting));
     }
 
     private static void RequirePassword(string password)

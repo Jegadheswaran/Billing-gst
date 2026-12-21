@@ -1,86 +1,55 @@
-# Email and SMS setup
+# Email setup
 
-**Easiest:** an administrator fills in Settings › Security and account › Email and SMS service, then sends a test email and a test SMS from there. The Gmail app password and the MSG91 key are encrypted for the Windows user. The rest of this page describes the file behind that form, for other providers.
+Invoxify sends login verification codes, password recovery codes, and security notices by email. A login with an email address cannot be used until that email has been verified. Mobile numbers are optional contact information and are not used for verification or message delivery.
 
-Verification codes, password notices and recovery notices are sent by email and SMS. Until both are set up, nothing can be verified: new logins cannot be activated and "Forgot password" with codes does not work. Existing logins still sign in with their password.
+## Gmail quick setup
 
-## Where the settings live
+1. Sign in to the Google account that will send the messages and enable 2-Step Verification.
+2. Create an App Password for that same account at [Google App Passwords](https://myaccount.google.com/apppasswords). Google may hide this option for managed accounts or accounts that do not meet its requirements.
+3. In Invoxify, open **Settings → Security and account**. Enter `smtp.gmail.com`, port `587`, enable STARTTLS, and use the complete Gmail address as the SMTP username. The sender address must be that account or a sender alias authorized by Google.
+4. Enter the App Password (spaces shown by Google may be omitted), save, then send a test email. Saving only stores settings; it does not confirm that Google accepts them.
 
-`config\messaging.json` in the program's data folder (the folder with `gst-billing.root`; next to `database` and `backups`). The program reads it on every send, so changes apply without a restart. Settings › Security and account shows whether each channel is ready.
+An ordinary Google account password is not accepted for Gmail SMTP. If Gmail reports `535 5.7.8`, confirm that the SMTP username and App Password belong to the same account, then create and save a new App Password. Workspace administrators may restrict App Passwords.
 
-The file holds **no passwords or keys**. It names Windows environment variables that hold them. Set those for your Windows user:
+## Where settings live
+
+Email settings are stored in `config\messaging.json` in the program's own data folder (the folder with `gst-billing.root`; next to `database` and `backups`). The program reads the file on every send. It contains no password or key.
+
+SMTP passwords are read first from the application secret store, then from the named environment variable or Windows environment variables. The default name is `BILLING_SMTP_PASSWORD`. In the settings screen, the password is encrypted with Windows DPAPI for the current Windows user in `config\messaging.secrets.json`; the settings file contains only the variable name. Re-enter it in Settings if the secret file was made by another Windows account, is unavailable, or the provider rejected a revoked/incorrect password. Saving a new password replaces the stored value.
 
 ```powershell
 [Environment]::SetEnvironmentVariable('BILLING_SMTP_PASSWORD', '<your SMTP or app password>', 'User')
 ```
 
-```powershell
-[Environment]::SetEnvironmentVariable('BILLING_SMS_KEY', '<your SMS provider key>', 'User')
-```
-
-Restart the program after setting them.
+Restart the program after setting a Windows environment variable.
 
 ## Example file
 
-Copy `docs\messaging.example.json` to `config\messaging.json` and fill it in.
+Copy `docs\messaging.example.json` to `config\messaging.json` and fill in the email provider settings. Never put a password or API key in this file.
 
 ### Email by SMTP
 
-Works with any SMTP relay: Gmail or Google Workspace (with an app password), Zoho Mail, Microsoft 365, or the SMTP relay of a transactional service such as Brevo, Amazon SES, SendGrid or Mailgun.
+Use SMTP with STARTTLS or the SMTP settings supplied by your email provider. Gmail uses `smtp.gmail.com`, port `587`, STARTTLS, the complete Gmail address, and an App Password. The username and sender address must be authorized by the provider. A test email reports whether the provider accepts a message; it cannot confirm final delivery.
 
 | Field | Meaning |
 |---|---|
 | `provider` | `Smtp` |
-| `host`, `port` | The SMTP server, usually port 587 |
-| `useTls` | `true` for STARTTLS (port 587) |
-| `username` | The SMTP login |
-| `passwordVariable` | The environment variable with the SMTP password, `BILLING_SMTP_PASSWORD` by default |
-| `from`, `fromName` | The sender address and name |
+| `host`, `port` | The SMTP server and port, usually 587 |
+| `useTls` | `true` for STARTTLS |
+| `username` | The SMTP login, normally the complete email address |
+| `passwordVariable` | Name used to retrieve the password; defaults to `BILLING_SMTP_PASSWORD` (the settings screen uses the DPAPI secret store) |
+| `from`, `fromName` | Sender address and optional display name |
 
 ### Email by a web request
 
-For a transactional service's HTTP API: `"provider": "Http"` and an `http` section, in the same form as for SMS below. Use `{to}`, `{subject}` and `{text}`.
+A transactional email provider can be used with `"provider": "Http"` and an `http` section under `email`. The request template supports `{to}`, `{subject}`, `{text}`, `{html}`, `{code}` and `{secret}`. The optional `secretVariable` names an environment variable or encrypted secret-store entry. Request data is escaped for the configured content type. The provider must use HTTPS.
 
-### SMS by a web request
+## What accepted means
 
-Indian SMS needs DLT registration: a registered sender ID and approved message templates, done through your provider. The `http` section describes the provider's API request:
+A code counts as sent when SMTP or the HTTPS provider accepts the message. The provider may not report final delivery. A send failure is shown, the code is cancelled, and the audit log records the failure. Codes and secrets are never written to logs.
 
-| Field | Meaning |
-|---|---|
-| `url` | The provider's https address |
-| `method` | `POST` or `GET` |
-| `headers` | Request headers, such as the key |
-| `contentType` | `application/json` or `application/x-www-form-urlencoded` |
-| `body` | The request body |
-| `secretVariable` | The environment variable with the provider key |
-| `successContains` | Text the provider's reply must contain to count as accepted |
+Common SMTP diagnostics identify the failing stage. `535 5.7.8` means credentials were rejected; check the exact account and password, especially Gmail App Password ownership. A STARTTLS or certificate error means the secure connection failed before authentication. Sender rejection requires an authorized sender address; recipient rejection requires checking the destination and provider policy. DNS, connection, timeout and throttling messages indicate their respective network/provider conditions.
 
-Placeholders replaced in the address, headers and body: `{to}` (+91 and 10 digits), `{mobile10}` (10 digits), `{mobile91}` (91 and 10 digits), `{code}` (the 8-digit code), `{text}` (the full message), `{subject}`, `{secret}` (the key). Values are escaped for JSON in a JSON body, and for URLs elsewhere.
+## Existing settings
 
-The example shows the shape of an MSG91 "flow" request. **Check it against your provider's current API documentation**: field names and addresses differ between providers and change over time.
-
-## What "sent" means
-
-A code counts as sent only when the provider accepted the request: SMTP accepted the message, or the web service answered with success (and with `successContains`, if set). The screen says "accepted by the mail service" or "accepted by the SMS service". Providers do not report final delivery to a desktop program. A failure is shown on screen, the code is cancelled at once, and the audit log records it. Codes are never written to the log or the database.
-
-## Notices by SMS
-
-Codes use the `http` template. Password-change and contact-change notices need a second template that takes the whole text: add `noticeHttp` to the `sms` section, in the same form, with `{text}` in place of `{code}` and your notice template's ID. Without it, notices go by email only, and the audit log records that the SMS notice was not sent.
-
-## This installation: Gmail and MSG91
-
-`config\messaging.json` is filled in for Gmail and MSG91. Still to do:
-
-1. In the file, replace `YOUR-ADDRESS@gmail.com` (twice) with the Gmail address that sends the codes, and `YOUR_MSG91_TEMPLATE_ID` with your DLT-approved MSG91 template ID. The template's variable must be named `otp` (`##otp##`), or change `"otp"` in the body to its name.
-2. Turn on 2-Step Verification for that Google account and create an app password at https://myaccount.google.com/apppasswords. A normal Gmail password does not work.
-3. Set the app password and the MSG91 auth key for your Windows user, then restart the program:
-
-```powershell
-[Environment]::SetEnvironmentVariable('BILLING_SMTP_PASSWORD', '<16-letter Gmail app password>', 'User')
-```
-
-```powershell
-[Environment]::SetEnvironmentVariable('BILLING_SMS_KEY', '<MSG91 auth key>', 'User')
-```
-
-Gmail limits how many messages an account sends per day (about 500 for a personal account), which is far above what codes for a few logins need.
+Older `messaging.json` files may contain an obsolete `sms` section. The application ignores that unknown field and continues to use the `email` section. Saving settings removes obsolete fields from the JSON it writes. Old SMS credentials are not read or deleted. The application does not change Windows environment variables. Email verification, password recovery and email changes use purpose-specific, single-use codes; administrator-assisted recovery remains separately audited and does not bypass verification of the replacement email.

@@ -56,21 +56,23 @@ Format 2 adds `invoice_delete_permit` and changes the trigger that guards issued
 
 Quotations, delivery challans and stock are left out, as you decided. Suppliers and purchases are not built and await your decision.
 
-## Email and mobile verification (format 3)
+## Email verification (format 3)
 
 | Subject | Rule |
 |---|---|
 | Codes | 8 digits from the system's secure random source. Stored only as a PBKDF2 hash (100,000 rounds, own salt). Never logged. |
 | Life | 5 minutes, one use, 5 wrong tries, then it stops working |
-| New code | 60 seconds after the last at the earliest; it ends the earlier code. At most 6 per channel per login per hour, and 6 verifications per login per hour. |
-| Verification | One email code and one mobile code, both needed. The screen holds a random 256-bit token; only its SHA-256 is stored. It lasts 15 minutes and is used once. A code for one purpose never completes another. |
-| Sign-in | A login waiting for verification gives no session, even with the right password, until both codes are verified |
-| Contact change | Current email and mobile verified first, then each new one; saved only after all are verified. Earlier contacts are told. |
-| Recovery | A request changes nothing. Only another administrator can approve it, with a recorded identity check. The new contacts are saved unverified, and the login must verify them with codes before it works. |
-| Sending | `config\messaging.json` holds the settings, environment variables hold the passwords and keys. "Sent" means accepted by the provider. A failed send cancels its code at once. |
-| Audit | Codes sent or not, wrong codes, verifications, resets, contact changes and recovery decisions, with masked contacts and never a code |
+| New code | 60 seconds after the last at the earliest; it ends the earlier code. At most 6 per login per hour, and 6 verifications per login per hour. |
+| Verification | One email code. The screen holds a random 256-bit token; only its SHA-256 is stored. It lasts 15 minutes and is used once. A code for one purpose never completes another. |
+| Sign-in | A login with an unverified email gets no session, even with the right password, until the email code is verified. Existing logins with no email can sign in to add one; any email they add must be verified. |
+| Contact change | Current email is verified first, then a new email; it is saved only after its code is verified. Mobile is contact information and has no verification state. Earlier verified email addresses are told. |
+| Recovery | A request changes nothing. Only another administrator can approve it, with a recorded identity check. The new email is saved unverified and must be verified before sign-in. A mobile number remains optional contact information. |
+| Sending | `config\messaging.json` holds email settings; the Settings screen keeps SMTP passwords in a Windows DPAPI current-user secret file beside that configuration, with environment variables as a fallback. Gmail uses STARTTLS and AUTH PLAIN with UTF-8 credentials over TLS. "Sent" means accepted by the provider. A failed send cancels its code at once. |
+| Audit | Codes sent or not, wrong codes, verifications, resets, contact changes and recovery decisions, with masked email addresses and never a code |
 
-Tables: `otp_flows`, `otp_codes`, `recovery_requests`, and `email`, `mobile`, `email_verified_at`, `mobile_verified_at`, `awaiting_verification` on `users` (`Schema/v3.sql`).
+Tables: `otp_flows`, `otp_codes`, `recovery_requests`, and `email`, `mobile`, `email_verified_at`, `mobile_verified_at`, `awaiting_verification` on `users` (`Schema/v3.sql`). Existing mobile columns and the historical `Sms` code value remain for database compatibility; authentication reads only `email_verified_at`, and obsolete pending mobile codes are closed without changing email codes or recovery records. No schema version change is needed.
+
+Password recovery starts from the registered email address, sends only a purpose-specific email code, and changes the password only after that code is consumed. OTPs are single-use and purpose-bound; changing a password closes unfinished flows for that user. Password recovery, administrator password reset, account disable/delete, role changes, and administrator-assisted account recovery invalidate the affected login's in-process session handles. This desktop application has no persistent server session store; sign-in sessions exist only in the running application process. Administrator-assisted account recovery requires an independent identity check and a second administrator's approval; the replacement email must still be verified before sign-in.
 
 ## Invoice numbers
 
@@ -87,7 +89,7 @@ A series has a prefix, an optional financial year and a counter, for example `IN
 | Reports | Yes | No | No |
 | Users, company details, backup and restore | Yes | No | No |
 
-Everyone added through the screens is an administrator, as you decided. The other two roles exist in the rules but are not offered.
+Administrators can add Administrator or Billing (User) logins through the screens. The View only role exists in the rules but is not offered there.
 
 ## Passwords
 

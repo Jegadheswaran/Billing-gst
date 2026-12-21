@@ -10,16 +10,16 @@ using Billing.Core;
 
 namespace Billing.Data;
 
-/// <summary>What is sent. Code is set for a one-time code, so an SMS template that takes only the code can use it.</summary>
-public sealed record OutgoingMessage(string Subject, string Text, string? Code = null);
+/// <summary>What is sent by the configured email service.</summary>
+public sealed record OutgoingMessage(string Subject, string Text, string? Code = null, string? Html = null);
 
 /// <summary>Sending failed, or was not accepted. Its message never contains a code.</summary>
 public sealed class DeliveryException(string message) : BillingException(message);
 
-/// <summary>Sends email and SMS. Success means the provider accepted the message; providers do not report delivery to a desktop program.</summary>
+/// <summary>Sends email. Success means the provider accepted the message; providers do not report delivery to a desktop program.</summary>
 public interface IMessenger
 {
-    /// <summary>Whether the channel has been set up, and if not, why.</summary>
+    /// <summary>Whether email has been set up, and if not, why.</summary>
     string? WhyNotReady(Channel channel);
 
     /// <exception cref="DeliveryException">Not set up, refused, or not reached.</exception>
@@ -60,26 +60,17 @@ public sealed class ConfiguredMessenger(string file) : IMessenger
 
     public void Send(Channel channel, string destination, OutgoingMessage message)
     {
+        if (channel != Channel.Email) throw new DeliveryException("Only email delivery is supported.");
         var settings = Read();
         if (Problem(channel, settings) is { } problem) throw new DeliveryException(problem);
-        if (channel == Channel.Email)
-        {
-            var email = settings.Email!;
-            if (email.Provider == EmailProvider.Smtp) SendSmtp(email, destination, message);
-            else SendHttp(email.Http!, "email", destination, message);
-        }
-        else
-        {
-            // A code template sends only a code, so a notice needs a template of its own. Without one it is not sent, and says so.
-            var template = message.Code is not null ? settings.Sms!.Http! : settings.Sms!.NoticeHttp
-                ?? throw new DeliveryException("No SMS template for notices is set up, so this notice went by email only.");
-            SendHttp(template, "SMS", destination, message);
-        }
+        var email = settings.Email!;
+        if (email.Provider == EmailProvider.Smtp) SendSmtp(email, destination, message);
+        else SendHttp(email.Http!, "email", destination, message);
     }
 
     private MessagingSettings Read()
     {
-        if (!System.IO.File.Exists(file)) throw new DeliveryException("Email and SMS are not set up yet. An administrator can set them up in Settings › Security and account.");
+        if (!System.IO.File.Exists(file)) throw new DeliveryException("Email is not set up yet. An administrator can set it up in Settings › Security and account.");
         try { return JsonSerializer.Deserialize<MessagingSettings>(System.IO.File.ReadAllText(file), Options) ?? new MessagingSettings(); }
         catch (JsonException problem) { throw new DeliveryException($"{file} cannot be read: {problem.Message}"); }
     }
@@ -99,8 +90,7 @@ public sealed class ConfiguredMessenger(string file) : IMessenger
             }
             return email.Http is null ? "Email is not set up: the \"http\" section for the email service is missing." : HttpProblem(email.Http, "Email");
         }
-        if (settings.Sms?.Http is not { } sms) return "SMS is not set up. Add an \"sms\" section with the SMS service's details to the messaging settings.";
-        return HttpProblem(sms, "SMS");
+        throw new DeliveryException("Only email delivery is supported.");
     }
 
     /// <summary>A value from the example file that was not filled in.</summary>
@@ -134,6 +124,8 @@ public sealed class ConfiguredMessenger(string file) : IMessenger
         var host = x.Host!;
         var port = x.Port ?? 587;
         var step = "connecting to " + host;
+        string? password = null;
+        string? authPayload = null;
         try
         {
             using var tcp = new System.Net.Sockets.TcpClient { ReceiveTimeout = 30_000, SendTimeout = 30_000 };
@@ -156,22 +148,27 @@ public sealed class ConfiguredMessenger(string file) : IMessenger
             {
                 step = "signing in";
                 if (!(stream is System.Net.Security.SslStream || smtp.Secured)) throw new SmtpRefusal("Signing in needs a secure connection.");
-                var password = Secret(x.PasswordVariable) ?? throw new SmtpRefusal("No password is saved.");
-                var plain = Convert.ToBase64String(Encoding.UTF8.GetBytes("\0" + x.Username + "\0" + password));
-                smtp.Command("AUTH PLAIN " + plain, 235); // never logged or shown
+                password = Secret(x.PasswordVariable) ?? throw new SmtpRefusal("No password is saved.");
+                authPayload = Convert.ToBase64String(Encoding.UTF8.GetBytes("\0" + x.Username + "\0" + password));
+                smtp.Command("AUTH PLAIN " + authPayload, 235); // never logged or shown
             }
-            step = "sending the email";
+            step = "checking the sender address";
             smtp.Command($"MAIL FROM:<{x.From}>", 250);
+            step = "checking the recipient address";
             smtp.Command($"RCPT TO:<{to}>", 250, 251);
+            step = "starting the email content transfer";
             smtp.Command("DATA", 354);
+            step = "sending the email content";
             smtp.Command(Compose(x, to, message) + "\r\n.", 250);
             try { smtp.Command("QUIT", 221); } catch (Exception problem) when (problem is IOException or SmtpRefusal) { } // already accepted
         }
         catch (Exception problem) when (problem is SmtpRefusal or IOException or System.Net.Sockets.SocketException or TimeoutException
             or System.Security.Authentication.AuthenticationException or AggregateException or InvalidOperationException)
         {
-            var reason = problem is AggregateException { InnerException: { } inner } ? inner.Message : problem.Message;
-            throw new DeliveryException($"The email could not be sent. While {step}: {Clean(reason)}{Advice(step, reason)}");
+            var cause = problem is AggregateException { InnerException: { } inner } ? inner : problem;
+            var reason = cause.Message;
+            var safe = Clean(reason, password, authPayload);
+            throw new DeliveryException($"The email could not be sent while {step}: {safe}{Advice(host, step, safe, cause)}");
         }
     }
 
@@ -182,24 +179,36 @@ public sealed class ConfiguredMessenger(string file) : IMessenger
         return ssl;
     }
 
-    private static string Advice(string step, string reason)
+    private static string Advice(string host, string step, string reason, Exception problem)
     {
         bool Has(string words) => reason.Contains(words, StringComparison.OrdinalIgnoreCase);
         if (Has("5.7.8") || Has("BadCredentials") || Has("not accepted"))
-            return " Gmail did not accept this address with this app password. Create a new app password at myaccount.google.com/apppasswords for the same Gmail address and save it here.";
+            return host.Equals("smtp.gmail.com", StringComparison.OrdinalIgnoreCase)
+                ? " Gmail rejected the credentials. Confirm the username is the intended complete Gmail address, then create a new App Password for that same account at myaccount.google.com/apppasswords and save it here. An ordinary Gmail password will not work."
+                : " Check the SMTP username and password, then save the provider's current SMTP credentials.";
         if (Has("5.7.9") || Has("5.7.14") || Has("WebLogin") || Has("InvalidSecondFactor"))
             return " Google wants the account checked: sign in to this Gmail account in a browser, confirm any security alert, then try again. An app password needs 2-Step Verification.";
         if (step == "signing in" && Has("closed"))
             return " Google closed the connection at sign-in, which it does when it distrusts the computer's address (often a VPN) or the account is restricted. Check for a security alert in the Gmail account.";
-        if (Has("certificate") || Has("authentication failed"))
-            return " Something on this computer, often antivirus that scans email, interfered with the secure connection.";
+        if (step == "checking the sender address") return " The provider rejected the sender address. Use the authenticated address or a sender alias already authorized by the provider.";
+        if (step == "checking the recipient address") return " Check the recipient address and the provider's recipient restrictions.";
+        if (step == "securing the connection") return " The server did not complete STARTTLS. Confirm the host, port and encryption setting required by the provider; credentials were not sent.";
+        if (Has("421") || Has("450") || Has("451") || Has("454") || Has("4.7.0") || Has("rate limit") || Has("too many"))
+            return " The provider may be throttling email. Wait before retrying and check the provider's sending limits.";
+        if (problem is System.Security.Authentication.AuthenticationException || Has("certificate"))
+            return " The secure TLS connection or certificate validation failed. Check the computer's date, network inspection settings, and provider TLS requirements.";
+        if (problem is System.Net.Sockets.SocketException socket && socket.SocketErrorCode == System.Net.Sockets.SocketError.HostNotFound)
+            return " The SMTP host could not be found. Check the host name and DNS/network access.";
+        if (problem is TimeoutException or TaskCanceledException) return " The SMTP server did not respond in time. Check network access and try again later.";
+        if (problem is System.Net.Sockets.SocketException) return " The SMTP server connection failed. Check the host, port, firewall and provider availability.";
         return "";
     }
 
-    /// <summary>A plain text email in UTF-8, with lines escaped as SMTP needs.</summary>
+    /// <summary>A UTF-8 plain text email, with an optional HTML alternative.</summary>
     private static string Compose(EmailSettings x, string to, OutgoingMessage message)
     {
         static string Word(string text) => "=?UTF-8?B?" + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) + "?=";
+        var boundary = "invoxify_" + Guid.NewGuid().ToString("N");
         var body = Convert.ToBase64String(Encoding.UTF8.GetBytes(message.Text.Replace("\r\n", "\n").Replace("\n", "\r\n")), Base64FormattingOptions.InsertLineBreaks);
         var domain = x.From!.Split('@')[^1];
         return string.Join("\r\n",
@@ -209,10 +218,14 @@ public sealed class ConfiguredMessenger(string file) : IMessenger
             "Date: " + DateTimeOffset.Now.ToString("ddd, dd MMM yyyy HH:mm:ss ", System.Globalization.CultureInfo.InvariantCulture) + DateTimeOffset.Now.ToString("zzz", System.Globalization.CultureInfo.InvariantCulture).Replace(":", ""),
             $"Message-ID: <{Guid.NewGuid():N}@{domain}>",
             "MIME-Version: 1.0",
-            "Content-Type: text/plain; charset=utf-8",
-            "Content-Transfer-Encoding: base64",
+            message.Html is null ? "Content-Type: text/plain; charset=utf-8" : $"Content-Type: multipart/alternative; boundary=\"{boundary}\"",
+            message.Html is null ? "Content-Transfer-Encoding: base64" : "",
             "",
-            body);
+            message.Html is null ? body : string.Join("\r\n",
+                $"--{boundary}", "Content-Type: text/plain; charset=utf-8", "Content-Transfer-Encoding: base64", "", body,
+                $"--{boundary}", "Content-Type: text/html; charset=utf-8", "Content-Transfer-Encoding: base64", "",
+                Convert.ToBase64String(Encoding.UTF8.GetBytes(message.Html.Replace("\r\n", "\n").Replace("\n", "\r\n")), Base64FormattingOptions.InsertLineBreaks),
+                $"--{boundary}--"));
     }
 
     private sealed class SmtpRefusal(string message) : Exception(message);
@@ -255,8 +268,8 @@ public sealed class ConfiguredMessenger(string file) : IMessenger
         {
             var values = new Dictionary<string, string>
             {
-                ["{to}"] = to, ["{mobile10}"] = to.StartsWith("+91", StringComparison.Ordinal) ? to[3..] : to, ["{mobile91}"] = to.TrimStart('+'),
-                ["{subject}"] = message.Subject, ["{text}"] = message.Text, ["{code}"] = message.Code ?? "", ["{secret}"] = secret,
+                ["{to}"] = to,
+                ["{subject}"] = message.Subject, ["{text}"] = message.Text, ["{html}"] = message.Html ?? "", ["{code}"] = message.Code ?? "", ["{secret}"] = secret,
             };
             foreach (var (key, value) in values)
                 template = template.Replace(key, part switch
@@ -280,7 +293,19 @@ public sealed class ConfiguredMessenger(string file) : IMessenger
         }
         catch (Exception problem) when (problem is HttpRequestException or TaskCanceledException or IOException or UriFormatException or FormatException)
         {
-            throw new DeliveryException($"The {name} service could not be reached: {Clean(problem.Message)}");
+            var cause = problem is HttpRequestException { InnerException: { } inner } ? inner : problem;
+            var detail = cause switch
+            {
+                TaskCanceledException => "timed out",
+                System.Security.Authentication.AuthenticationException => "failed TLS certificate validation",
+                System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.HostNotFound } => "could not resolve the provider host",
+                System.Net.Sockets.SocketException => "could not connect to the provider",
+                UriFormatException or FormatException => "has an invalid endpoint or content type",
+                IOException => "ended unexpectedly",
+                _ => "could not be reached",
+            };
+            // Do not include the raw exception: HttpRequestException can include a URL containing {secret} or {code}.
+            throw new DeliveryException($"The {name} service request {detail}. Check the HTTPS endpoint and network, then try again.");
         }
         using (response)
         {
@@ -291,7 +316,12 @@ public sealed class ConfiguredMessenger(string file) : IMessenger
     }
 
     /// <summary>Error text from a provider, shortened. It never holds the code: the code is only in the message body.</summary>
-    private static string Clean(string text) => text.Length > 160 ? text[..160] + "…" : text;
+    private static string Clean(string text, params string?[] secrets)
+    {
+        foreach (var secret in secrets.Where(s => !string.IsNullOrEmpty(s))) text = text.Replace(secret!, "[redacted]", StringComparison.Ordinal);
+        text = text.Replace("\r", " ").Replace("\n", " ");
+        return text.Length > 240 ? text[..240] + "…" : text;
+    }
 }
 
 public enum EmailProvider { Smtp, Http }
@@ -299,7 +329,6 @@ public enum EmailProvider { Smtp, Http }
 public sealed class MessagingSettings
 {
     public EmailSettings? Email { get; set; }
-    public SmsSettings? Sms { get; set; }
 }
 
 public sealed class EmailSettings
@@ -317,17 +346,9 @@ public sealed class EmailSettings
     public HttpTemplate? Http { get; set; }
 }
 
-public sealed class SmsSettings
-{
-    /// <summary>For codes.</summary>
-    public HttpTemplate? Http { get; set; }
-    /// <summary>For notices, such as a changed password: a second template that takes {text}. Optional.</summary>
-    public HttpTemplate? NoticeHttp { get; set; }
-}
-
 /// <summary>
 /// A web request to a provider. In the address and headers, and in the body, these are replaced:
-/// {to}, {mobile10}, {mobile91}, {subject}, {text}, {code} and {secret}, the value of <see cref="SecretVariable"/>.
+/// {to}, {subject}, {text}, {html}, {code} and {secret}, the value of <see cref="SecretVariable"/>.
 /// </summary>
 public sealed class HttpTemplate
 {

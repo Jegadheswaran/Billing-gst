@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework><OutputType>WinExe</OutputType><UseWPF>true</UseWPF>
+    <AssemblyName>GstBilling</AssemblyName><AssemblyTitle>GST Billing</AssemblyTitle>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon><ApplicationManifest>app.manifest</ApplicationManifest>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Billing.Data\Billing.Data.csproj" /><ProjectReference Include="..\Billing.Documents\Billing.Documents.csproj" />
+    <Resource Include="Assets\*" />
+  </ItemGroup>
+</Project>

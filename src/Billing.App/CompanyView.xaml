@@ -1,0 +1,45 @@
+<UserControl x:Class="Billing.App.CompanyView" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:app="clr-namespace:Billing.App">
+  <StackPanel x:Name="Form" HorizontalAlignment="Left">
+  <StackPanel x:Name="Details" Width="700" HorizontalAlignment="Left" Margin="0,0,24,24">
+    <TextBlock Text="Company details" Style="{StaticResource Heading}" Margin="0,0,0,18" />
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="336" /><ColumnDefinition Width="28" /><ColumnDefinition Width="336" /></Grid.ColumnDefinitions>
+      <StackPanel>
+        <app:TextField x:Name="CompanyName" Label="Company name" MaxLength="120" />
+        <app:TextField x:Name="Tagline" Label="Tagline" MaxLength="120" />
+        <app:TextField x:Name="Address" Label="Address" Multiline="True" MaxLength="400" />
+        <app:StateField x:Name="State" />
+      </StackPanel>
+      <StackPanel Grid.Column="2">
+        <app:TextField x:Name="Gstin" Label="GSTIN" MaxLength="15" />
+        <app:TextField x:Name="Phone" Label="Phone" MaxLength="80" />
+        <app:TextField x:Name="Email" Label="Email" MaxLength="120" />
+      </StackPanel>
+    </Grid>
+    <TextBlock Text="Bank details for invoices" Style="{StaticResource Heading}" Margin="0,12,0,16" />
+    <Grid>
+      <Grid.ColumnDefinitions><ColumnDefinition Width="336" /><ColumnDefinition Width="28" /><ColumnDefinition Width="336" /></Grid.ColumnDefinitions>
+      <StackPanel>
+        <app:TextField x:Name="BankName" Label="Bank and branch" MaxLength="120" />
+        <app:TextField x:Name="BankIfsc" Label="IFSC" MaxLength="11" />
+      </StackPanel>
+      <app:TextField x:Name="BankAccount" Grid.Column="2" Label="Account number" MaxLength="40" />
+    </Grid>
+    <app:TextField x:Name="Terms" Label="Invoice terms" Multiline="True" MaxLength="1000" />
+    <app:Message x:Name="CompanyMessage" />
+    <Button Content="Save company details" Style="{StaticResource Primary}" HorizontalAlignment="Left" Click="SaveCompany" />
+
+  </StackPanel>
+  <StackPanel x:Name="Numbers" Width="316" HorizontalAlignment="Left" Margin="24,0,0,24">
+    <TextBlock Text="Invoice numbers" Style="{StaticResource Heading}" Margin="0,0,0,18" />
+    <app:TextField x:Name="Prefix" Label="Prefix" MaxLength="10" />
+    <app:TextField x:Name="Next" Label="Next number" MaxLength="8" />
+    <CheckBox x:Name="IncludeYear" Margin="0,0,0,16" Click="PreviewNumber" AutomationProperties.Name="Add the financial year and start again from 1 each April">
+      <TextBlock Text="Add the financial year and start again from 1 each April" TextWrapping="Wrap" Width="280" />
+    </CheckBox>
+    <TextBlock x:Name="NumberPreview" Style="{StaticResource Body}" Margin="0,0,0,16" />
+    <app:Message x:Name="NumberMessage" />
+    <Button Content="Save numbering" Style="{StaticResource Primary}" HorizontalAlignment="Left" Click="SaveNumbering" />
+  </StackPanel>
+  </StackPanel>
+</UserControl>

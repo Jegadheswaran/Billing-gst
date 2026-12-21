@@ -1,0 +1,28 @@
+# The SDK and build output: rebuilt by build/env.sh and build/publish.sh
+.tools/
+build/bin/
+build/obj/
+build/publish/
+**/bin/
+**/obj/
+tests/.work/
+TestResults/
+
+# This installation's data: never in the repository
+database/
+backups/
+config/
+logs/
+*.db
+*.db-wal
+*.db-shm
+gst-billing.root
+*.root
+
+# This business's own logo, and private working notes
+logo/
+notes/
+docs/evidence/
+
+*.user
+.vs/

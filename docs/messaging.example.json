@@ -1,0 +1,25 @@
+{
+  // Copy to config\messaging.json in the data folder. No passwords or keys here: only the names of the environment variables that hold them.
+  "email": {
+    "provider": "Smtp",
+    "host": "smtp.example.com",
+    "port": 587,
+    "useTls": true,
+    "username": "billing@example.com",
+    "passwordVariable": "BILLING_SMTP_PASSWORD",
+    "from": "billing@example.com",
+    "fromName": "Your Business Name"
+  },
+  "sms": {
+    "http": {
+      // The shape of an MSG91 flow request. Check every field against your provider's current API documentation.
+      "url": "https://control.msg91.com/api/v5/flow",
+      "method": "POST",
+      "headers": { "authkey": "{secret}" },
+      "contentType": "application/json",
+      "body": "{\"template_id\":\"YOUR_DLT_TEMPLATE_ID\",\"short_url\":\"0\",\"recipients\":[{\"mobiles\":\"{mobile91}\",\"otp\":\"{code}\"}]}",
+      "secretVariable": "BILLING_SMS_KEY",
+      "successContains": "success"
+    }
+  }
+}

@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0-windows</TargetFramework><UseWPF>true</UseWPF></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Billing.Data\Billing.Data.csproj" />
+    <!-- 6.2.4 is the last version under the MIT licence. 6.5 and later are AGPL. Do not upgrade without a licence decision. -->
+    <PackageReference Include="PDFsharp-wpf" Version="[6.2.4]" />
+    <EmbeddedResource Include="..\Billing.App\Assets\logo.png" LogicalName="logo.png" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,23 @@
+<!-- The navy panel with an angled edge. Shared by every screen shown before signing in. -->
+<UserControl x:Class="Billing.App.BrandPanel" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Grid>
+    <Path Stretch="Fill" Fill="{StaticResource Steel}" Data="M0,0 L89,0 L100,50 L84,100 L0,100 Z" />
+    <Path Stretch="Fill" Fill="{StaticResource Royal}" Data="M0,0 L84,0 L100,50 L86,100 L0,100 Z" />
+    <!-- A soft glow behind the logo. Its centre follows the logo. -->
+    <Path Stretch="Fill" Margin="0,0,26,0" Data="M0,0 L82,0 L100,50 L84,100 L0,100 Z">
+      <Path.Fill>
+        <RadialGradientBrush x:Name="Glow" MappingMode="Absolute" RadiusX="270" RadiusY="270">
+          <GradientStop Color="#001E5C" Offset="0" /><GradientStop Color="#001E5C" Offset="0.42" /><GradientStop Color="#011A52" Offset="0.72" /><GradientStop Color="#011446" Offset="1" />
+        </RadialGradientBrush>
+      </Path.Fill>
+    </Path>
+    <!-- 464 image pixels shown at 371 units, so each pixel is drawn exactly once at 125% display scaling -->
+    <Image x:Name="Logo" Width="371.2" Height="348.8" Margin="0,0,62,0" HorizontalAlignment="Center" VerticalAlignment="Center"
+           RenderOptions.BitmapScalingMode="HighQuality" AutomationProperties.Name="Logo" />
+    <!-- The cutting line. It is drawn once, as the laser travels, when the panel first appears. -->
+    <Canvas IsHitTestVisible="False">
+      <Polyline x:Name="Beam" Stroke="{StaticResource Gold}" StrokeThickness="2" />
+      <Ellipse x:Name="Spark" Width="9" Height="9" Fill="White" Opacity="0"><Ellipse.Effect><DropShadowEffect Color="#F5C518" BlurRadius="16" ShadowDepth="0" /></Ellipse.Effect></Ellipse>
+    </Canvas>
+  </Grid>
+</UserControl>

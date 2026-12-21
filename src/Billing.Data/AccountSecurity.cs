@@ -37,7 +37,7 @@ public sealed record RecoveryRequest(long Id, string Username, string FullName, 
     string Status, string ReviewedBy, DateTimeOffset? ReviewedAt, string IdentityCheck, string ReviewNote, bool AccountFound);
 
 /// <summary>
-/// Verification by email, through the Invoxify email service. Mobile numbers remain ordinary contact information.
+/// Verification by email, through the GST Billing email service. Mobile numbers remain ordinary contact information.
 /// The service makes, emails and checks the codes (8 random digits, a 5-minute life, one use, 5 wrong tries, a new one after
 /// 60 seconds at the earliest, which ends the earlier one). This program never sees a code: a right code earns a receipt signed by
 /// the service, and a verification counts here only once that receipt's signature, installation, purpose, address and binding all
@@ -236,7 +236,7 @@ public sealed class AccountSecurity(Database db, IOtpService otp)
             if (row is null) return ("There is no code waiting to be checked. Ask for a new code.", null);
             if (row.Challenge is null || row.Expires <= db.Clock.GetUtcNow())
             {
-                // Expired, or a code from before the Invoxify email service, which only the earlier program could check.
+                // Expired, or a code from before the GST Billing email service, which only the earlier program could check.
                 connection.Execute("UPDATE otp_codes SET closed_at = $now WHERE id = $id", ("$now", db.Now), ("$id", row.Id));
                 return ("This code has expired. Ask for a new code.", null);
             }
@@ -308,7 +308,7 @@ public sealed class AccountSecurity(Database db, IOtpService otp)
                 { Closed: true, Attempts: >= MaxAttempts } => (CodeState.Locked, "Too many wrong codes. Ask for a new code."),
                 { Closed: true } => (CodeState.Expired, "This code no longer works. Ask for a new code."),
                 var x when x.Expires <= now => (CodeState.Expired, "The code has expired. Ask for a new code."),
-                _ => (CodeState.Sent, $"Code sent to {masked} by Invoxify email. It expires at {TimeZoneInfo.ConvertTime(last.Expires, db.Clock.LocalTimeZone):HH:mm}."),
+                _ => (CodeState.Sent, $"Code sent to {masked} by GST Billing email. It expires at {TimeZoneInfo.ConvertTime(last.Expires, db.Clock.LocalTimeZone):HH:mm}."),
             };
             var wait = last is null ? 0 : Math.Max(0, (int)Math.Ceiling((last.Created + ResendAfter - now).TotalSeconds));
             channels.Add(new ChannelStatus(channel, masked, state, note, state == CodeState.Verified ? 0 : wait, last is null ? MaxAttempts : (int)Math.Max(0, MaxAttempts - last.Attempts)));

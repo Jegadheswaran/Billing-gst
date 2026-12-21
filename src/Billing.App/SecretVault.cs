@@ -6,10 +6,10 @@ using System.Text.Json;
 namespace Billing.App;
 
 /// <summary>
-/// This installation's credential for the Invoxify email service (an id and a secret it was given when it first registered).
+/// This installation's credential for the GST Billing email service (an id and a secret it was given when it first registered).
 /// Kept in config\messaging.secrets.json, encrypted by Windows for the signed-in Windows user (DPAPI): only that Windows account
 /// on this computer can read it. Never in the database, its backups or the source code. If it cannot be read, the program simply
-/// registers again. No email provider password or key is ever stored here: those stay on the Invoxify server.
+/// registers again. No email provider password or key is ever stored here: those stay on the GST Billing server.
 /// </summary>
 public static class SecretVault
 {

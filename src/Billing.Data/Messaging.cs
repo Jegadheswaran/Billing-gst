@@ -29,7 +29,7 @@ public sealed record OtpCheck(string? Receipt, string Message, int AttemptsLeft,
 public sealed record VerifiedReceipt(string ChallengeId, OtpPurpose Purpose, string Email, string Binding, DateTimeOffset ExpiresAt);
 
 /// <summary>
-/// Email verification by the Invoxify email service. The service makes, sends and checks the codes; this program sends only an
+/// Email verification by the GST Billing email service. The service makes, sends and checks the codes; this program sends only an
 /// email address, the purpose and an opaque binding, and never sees a code or a provider key.
 /// </summary>
 public interface IOtpService
@@ -53,7 +53,7 @@ public interface IOtpService
 }
 
 /// <summary>
-/// Talks to the Invoxify email service over HTTPS. The service address and its public receipt key are fixed when the program is
+/// Talks to the GST Billing email service over HTTPS. The service address and its public receipt key are fixed when the program is
 /// built (they are not customer settings). On first use the program registers itself and keeps the installation id and secret
 /// through <paramref name="loadCredential"/> and <paramref name="saveCredential"/>, encrypted for the Windows user.
 /// </summary>
@@ -61,8 +61,8 @@ public sealed class ManagedOtpClient(string? serviceUrl, string? receiptPublicKe
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(20) };
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private const string Unreachable = "The Invoxify email service cannot be reached. Check the internet connection and try again.";
-    private const string NotAvailable = "Email verification is not available in this copy of Invoxify. Contact Invoxify support.";
+    private const string Unreachable = "The GST Billing email service cannot be reached. Check the internet connection and try again.";
+    private const string NotAvailable = "Email verification is not available in this copy of GST Billing. Contact whoever supplied GST Billing.";
     private readonly Lock gate = new();
     private (string Id, string Secret)? credential;
 
@@ -140,7 +140,7 @@ public sealed class ManagedOtpClient(string? serviceUrl, string? receiptPublicKe
         }
         catch (Exception problem) when (problem is FormatException or KeyNotFoundException or InvalidOperationException)
         {
-            throw new DeliveryException("The Invoxify email service gave an answer this program does not understand. Update Invoxify.");
+            throw new DeliveryException("The GST Billing email service gave an answer this program does not understand. Update GST Billing.");
         }
     }
 
@@ -215,8 +215,8 @@ public sealed class ManagedOtpClient(string? serviceUrl, string? receiptPublicKe
         return (int)status switch
         {
             429 => "Too many requests. Try again in a few minutes.",
-            >= 500 => "The Invoxify email service is not available right now. Try again in a few minutes.",
-            _ => "The Invoxify email service refused the request.",
+            >= 500 => "The GST Billing email service is not available right now. Try again in a few minutes.",
+            _ => "The GST Billing email service refused the request.",
         };
     }
 

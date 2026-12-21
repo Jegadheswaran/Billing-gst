@@ -3,7 +3,7 @@ using System.Reflection;
 namespace Billing.App;
 
 /// <summary>
-/// Where the Invoxify email service is. Fixed when the program is built, not a customer setting. For development only, the
+/// Where the GST Billing email service is. Fixed when the program is built, not a customer setting. For development only, the
 /// environment variables INVOXIFY_EMAIL_SERVICE_URL and INVOXIFY_EMAIL_RECEIPT_KEY take precedence.
 /// </summary>
 public static class EmailService

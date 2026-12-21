@@ -13,7 +13,9 @@ services:
       - key: Email__Provider
         value: Brevo
       - key: Email__SenderName
-        value: Invoxify
+        value: GST Billing
+      - key: Email__ProductName
+        value: GST Billing
       # Render's own proxy is the only way in, so its forwarded client address and HTTPS scheme are trusted.
       - key: Hosting__BehindPlatformProxy
         value: "true"

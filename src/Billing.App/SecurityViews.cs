@@ -460,7 +460,7 @@ public sealed class RecoveryRequestsView : UserControl
 }
 
 /// <summary>
-/// Email verification is managed by Invoxify: nothing to set up, and no credentials, provider keys or configuration forms are shown.
+/// Email verification is managed by GST Billing: nothing to set up, and no credentials, provider keys or configuration forms are shown.
 /// </summary>
 public sealed class ManagedEmailStatusView : UserControl
 {
@@ -469,7 +469,7 @@ public sealed class ManagedEmailStatusView : UserControl
         var problem = App.Messenger.WhyNotReady();
         var title = new StackPanel { Orientation = Orientation.Horizontal, Children =
         {
-            new TextBlock { Text = "Managed by Invoxify", Style = Ui.Style("Strong"), Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center },
+            new TextBlock { Text = "Managed by GST Billing", Style = Ui.Style("Strong"), Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center },
             Ui.Tag(problem is null ? "Active" : "Overdue", problem is null ? "Active" : "Not available"),
         } };
         var text = new TextBlock
@@ -477,7 +477,7 @@ public sealed class ManagedEmailStatusView : UserControl
             Text = problem ?? "Verification emails are automatically delivered. No email configuration is required.",
             Style = Ui.Style("Small"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0),
         };
-        var privacy = SecurityFlows.Lead("Only the email address a code goes to is sent to the Invoxify email service. Invoices, customers, items, payments and passwords stay on this computer.");
+        var privacy = SecurityFlows.Lead("Only the email address a code goes to is sent to the GST Billing email service. Invoices, customers, items, payments and passwords stay on this computer.");
         privacy.Margin = new Thickness(0, 10, 0, 0);
         Content = Ui.Stack(Ui.TitleBlock([(1, Ui.Stack(title, text))]), privacy);
     }

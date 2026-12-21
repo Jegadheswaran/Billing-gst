@@ -14,7 +14,7 @@ public partial class App : Application
 
     public static Database Db { get; private set; } = null!;
     /// <summary>
-    /// Email verification codes and security notices, by the Invoxify email service. Nothing to set up: the service address and its
+    /// Email verification codes and security notices, by the GST Billing email service. Nothing to set up: the service address and its
     /// public receipt key are built into the program (InvoxifyEmailServiceUrl and InvoxifyEmailReceiptKey in Billing.App.csproj).
     /// </summary>
     public static IOtpService Messenger { get; private set; } = null!;
@@ -30,8 +30,7 @@ public partial class App : Application
         }
 
         // Closed by hand, because a message shown while it is open would disappear together with it.
-        var loading = new SplashScreen("assets/splash.png");
-        loading.Show(autoClose: false);
+        var loading = new StartScreen(); // the business's own logo\splash.png if there is one
 
         DispatcherUnhandledException += (_, args) =>
         {

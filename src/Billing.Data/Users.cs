@@ -28,7 +28,7 @@ public sealed record UserRecord(long Id, string Username, string DisplayName, Ro
 /// <summary>A login that has an email cannot sign in until that email is verified by code.</summary>
 public sealed record NewUser(string Username, string DisplayName, Role Role, string Password, string Email = "", string Mobile = "");
 
-/// <param name="messenger">The Invoxify email service, which tells people when their password changes. Without one, nobody is told.</param>
+/// <param name="messenger">The GST Billing email service, which tells people when their password changes. Without one, nobody is told.</param>
 public sealed class Users(Database db, IOtpService? messenger = null)
 {
     private const int AttemptsBeforeLock = 5;

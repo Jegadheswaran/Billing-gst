@@ -47,7 +47,7 @@ public sealed record ServiceSettings(
         var limits = config.GetSection("Limits").Get<Limits>() ?? new Limits();
         return new ServiceSettings(
             config["Storage:Database"] ?? "data/otp.db", pepper, receiptKey,
-            provider, sender, config["Email:SenderName"] ?? "Invoxify", config["Email:ProductName"] ?? "Invoxify", brevoKey, drop,
+            provider, sender, config["Email:SenderName"] ?? "GST Billing", config["Email:ProductName"] ?? "GST Billing", brevoKey, drop,
             config.GetValue("Hosting:RequireHttps", true), config.GetSection("Hosting:KnownProxies").Get<string[]>() ?? [],
             config.GetValue("Hosting:BehindPlatformProxy", false), limits);
     }

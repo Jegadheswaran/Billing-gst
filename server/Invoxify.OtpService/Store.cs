@@ -10,7 +10,6 @@ namespace Invoxify.OtpService;
 public sealed class Store
 {
     private const string Schema = """
-        PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS installations (
           id TEXT PRIMARY KEY, secret_hash TEXT NOT NULL, created_at INTEGER NOT NULL, last_seen_at INTEGER, disabled_at INTEGER
         ) STRICT;
@@ -34,6 +33,14 @@ public sealed class Store
         var full = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
         connectionString = new SqliteConnectionStringBuilder { DataSource = full, Mode = SqliteOpenMode.ReadWriteCreate }.ToString();
+        // WAL cannot be switched on inside a transaction, so it is set first, on its own.
+        using (var connection = new SqliteConnection(connectionString))
+        {
+            connection.Open();
+            using var wal = connection.CreateCommand();
+            wal.CommandText = "PRAGMA journal_mode = WAL;";
+            wal.ExecuteNonQuery();
+        }
         Run(tx => tx.Execute(Schema));
     }
 

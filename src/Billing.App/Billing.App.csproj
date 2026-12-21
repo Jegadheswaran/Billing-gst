@@ -4,7 +4,15 @@
     <AssemblyName>GstBilling</AssemblyName><AssemblyTitle>GST Billing</AssemblyTitle>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon><ApplicationManifest>app.manifest</ApplicationManifest>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- The Invoxify email service, built in at publish time: dotnet publish -p:InvoxifyEmailServiceUrl=https://... -p:InvoxifyEmailReceiptKey=...
+         The receipt key is the service's PUBLIC key (not secret). No provider key or password is ever built into the program. -->
+    <InvoxifyEmailServiceUrl Condition="'$(InvoxifyEmailServiceUrl)' == ''"></InvoxifyEmailServiceUrl>
+    <InvoxifyEmailReceiptKey Condition="'$(InvoxifyEmailReceiptKey)' == ''"></InvoxifyEmailReceiptKey>
   </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="InvoxifyEmailServiceUrl" Value="$(InvoxifyEmailServiceUrl)" />
+    <AssemblyMetadata Include="InvoxifyEmailReceiptKey" Value="$(InvoxifyEmailReceiptKey)" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Billing.Data\Billing.Data.csproj" /><ProjectReference Include="..\Billing.Documents\Billing.Documents.csproj" />
     <Resource Include="Assets\*" />

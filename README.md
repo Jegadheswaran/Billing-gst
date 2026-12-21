@@ -21,7 +21,8 @@ See [docs/BUILD_INSTRUCTIONS.md](docs/BUILD_INSTRUCTIONS.md). In short: put the 
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Design system](docs/DESIGN_SYSTEM.md)
-- [Email setup](docs/MESSAGING_SETUP.md)
+- [Email verification](docs/MESSAGING_SETUP.md)
+- [Email service (operators)](docs/EMAIL_SERVICE.md)
 - [Changelog](docs/CHANGELOG.md)
 
-Gmail requires a Google App Password for SMTP (not the normal account password). See the email setup guide for configuration and troubleshooting.
+Verification emails are sent by the Invoxify email service: customers set up nothing. The service itself is in `server/Invoxify.OtpService`; see the email service guide for hosting it.

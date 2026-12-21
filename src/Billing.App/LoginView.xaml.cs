@@ -138,7 +138,7 @@ public partial class LoginView : UserControl
             var done = false;
             await Ui.Run(form, message, () => { Security.ResetPassword(token, chosen); done = true; }, () => { });
             if (!done) return;
-            Username.Clear();
+            Username.Text = "";
             BackToSignIn();
             SignInMessage.Success("Your password is changed. Sign in with the new one.");
         });

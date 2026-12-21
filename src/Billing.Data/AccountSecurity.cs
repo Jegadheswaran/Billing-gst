@@ -37,11 +37,14 @@ public sealed record RecoveryRequest(long Id, string Username, string FullName, 
     string Status, string ReviewedBy, DateTimeOffset? ReviewedAt, string IdentityCheck, string ReviewNote, bool AccountFound);
 
 /// <summary>
-/// Verification by email. Mobile numbers remain ordinary contact information.
-/// Codes: 8 random digits, a 5-minute life, one use, 5 wrong tries, a new one after 60 seconds at the earliest (which ends the earlier one),
-/// and at most <see cref="CodesPerHour"/> per channel per hour for each login. Only salted hashes of codes and tokens are stored, and nothing logs a code.
+/// Verification by email, through the Invoxify email service. Mobile numbers remain ordinary contact information.
+/// The service makes, emails and checks the codes (8 random digits, a 5-minute life, one use, 5 wrong tries, a new one after
+/// 60 seconds at the earliest, which ends the earlier one). This program never sees a code: a right code earns a receipt signed by
+/// the service, and a verification counts here only once that receipt's signature, installation, purpose, address and binding all
+/// match, and it has not been used before. Logins, passwords and every business record stay in the local database.
+/// At most <see cref="CodesPerHour"/> codes per login per hour are asked for, on top of the service's own limits.
 /// </summary>
-public sealed class AccountSecurity(Database db, IMessenger messenger)
+public sealed class AccountSecurity(Database db, IOtpService otp)
 {
     public static readonly TimeSpan CodeLife = TimeSpan.FromMinutes(5), FlowLife = TimeSpan.FromMinutes(15), ResendAfter = TimeSpan.FromSeconds(60);
     public const int MaxAttempts = 5, CodesPerHour = 6, FlowsPerHour = 6, RecoveryRequestsPerDay = 3;
@@ -175,7 +178,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
 
     private void Issue(string token, Channel channel)
     {
-        var (destination, code, id, purpose, userId) = db.Write(connection =>
+        var (destination, purpose, flowHash, userId, previous) = db.Write(connection =>
         {
             var flow = Open(connection, token);
             var destination = Destinations(connection, flow).FirstOrDefault(x => x.Channel == channel).Destination
@@ -187,72 +190,100 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
             if (connection.Scalar<long>("SELECT count(*) FROM otp_codes WHERE user_id = $id AND channel = $channel AND created_at > $since",
                     ("$id", flow.UserId), ("$channel", channel.ToString()), ("$since", Stamp(now.AddHours(-1)))) >= CodesPerHour)
                 throw new BillingException("Too many codes were sent to this email in the last hour. Try again later.");
-            connection.Execute("UPDATE otp_codes SET closed_at = $now WHERE flow_hash = $flow AND channel = $channel AND closed_at IS NULL", ("$now", Stamp(now)), ("$flow", flow.Hash), ("$channel", channel.ToString()));
-            var code = OneTimeCodes.New();
-            var id = connection.Insert("INSERT INTO otp_codes (flow_hash, user_id, channel, destination, code_hash, created_at, expires_at) VALUES ($flow, $user, $channel, $to, $hash, $now, $until)",
-                ("$flow", flow.Hash), ("$user", flow.UserId), ("$channel", channel.ToString()), ("$to", destination), ("$hash", OneTimeCodes.Hash(code)), ("$now", Stamp(now)), ("$until", Stamp(now + CodeLife)));
-            return (destination, code, id, flow.Purpose, flow.UserId);
+            // The service's challenge for this verification, if one was made: a new code then replaces its code.
+            var previous = connection.Scalar<string>("SELECT challenge_id FROM otp_codes WHERE flow_hash = $flow AND channel = $channel AND challenge_id IS NOT NULL AND verified_at IS NULL ORDER BY id DESC LIMIT 1",
+                ("$flow", flow.Hash), ("$channel", channel.ToString()));
+            return (destination, flow.Purpose, flow.Hash, flow.UserId, previous);
         });
 
-        // Sent after saving, so a slow provider never holds the database. A code that was not sent is closed at once.
-        string problem = "";
-        try { messenger.Send(channel, destination, CodeMessage(purpose, code)); }
+        // Asked for outside the database, so a slow service never holds it. A code that was not sent is recorded as such, never as sent.
+        OtpChallenge? challenge = null;
+        var problem = "";
+        try
+        {
+            try { challenge = previous is null ? otp.Request(purpose, destination, flowHash) : otp.Resend(previous); }
+            catch (ChallengeEndedException) { challenge = otp.Request(purpose, destination, flowHash); }
+        }
         catch (DeliveryException failure) { problem = failure.Message; }
         db.Write(connection =>
         {
-            if (problem.Length == 0) connection.Execute("UPDATE otp_codes SET sent = 1 WHERE id = $id", ("$id", id));
-            else connection.Execute("UPDATE otp_codes SET problem = $problem, closed_at = $now WHERE id = $id", ("$problem", problem), ("$now", db.Now), ("$id", id));
-            db.Audit(connection, null, problem.Length == 0 ? "code sent" : "code not sent", userId.ToString(CultureInfo.InvariantCulture),
-                $"{purpose}, email {Contacts.Mask(destination)}{(problem.Length == 0 ? "" : ": " + problem)}");
+            var now = db.Now;
+            connection.Execute("UPDATE otp_codes SET closed_at = $now WHERE flow_hash = $flow AND channel = $channel AND closed_at IS NULL", ("$now", now), ("$flow", flowHash), ("$channel", channel.ToString()));
+            connection.Execute("""
+                INSERT INTO otp_codes (flow_hash, user_id, channel, destination, code_hash, created_at, expires_at, sent, problem, closed_at, challenge_id)
+                VALUES ($flow, $user, $channel, $to, '', $now, $until, $sent, $problem, $closed, $challenge)
+                """, ("$flow", flowHash), ("$user", userId), ("$channel", channel.ToString()), ("$to", destination), ("$now", now),
+                ("$until", challenge is null ? now : Stamp(challenge.ExpiresAt)), ("$sent", challenge is not null), ("$problem", problem),
+                ("$closed", challenge is null ? now : null), ("$challenge", challenge?.ChallengeId));
+            db.Audit(connection, null, challenge is null ? "code not sent" : "code sent", userId.ToString(CultureInfo.InvariantCulture),
+                $"{purpose}, email {Contacts.Mask(destination)}{(challenge is null ? ": " + problem : "")}");
         });
     }
 
-    private OutgoingMessage CodeMessage(OtpPurpose purpose, string code)
-    {
-        var company = Company();
-        var why = purpose switch
-        {
-            OtpPurpose.Activate => "verify your new login",
-            OtpPurpose.ResetPassword => "reset your password",
-            OtpPurpose.ConfirmIdentity => "confirm it is you",
-            _ => "verify your new contact details",
-        };
-        var text = $"{code} is your {company} code to {why}. It expires in {CodeLife.TotalMinutes:0} minutes and works once. Do not share it with anyone. If you did not ask for it, tell your administrator.";
-        return new OutgoingMessage($"{company} verification code", text, code, Html(company, why, text, code));
-    }
-
-    /// <summary>Checks one code. A wrong code uses up one of the five tries; the fifth ends the code.</summary>
+    /// <summary>
+    /// Checks one code with the service. A wrong code uses up one of the five tries; the fifth ends the code. A right one counts
+    /// only when the service's signed receipt matches this verification exactly, and only once.
+    /// </summary>
     public OtpStatus Verify(string token, Channel channel, string typed)
     {
         var digits = OneTimeCodes.Normalise(typed);
         if (digits.Length != OneTimeCodes.Digits) throw new BillingException($"Enter the {OneTimeCodes.Digits}-digit code from your email.");
+        var waiting = db.Write<(string Problem, CodeRow? Row)>(connection =>
+        {
+            var flow = Open(connection, token);
+            var row = connection.Query("SELECT id, challenge_id, destination, expires_at FROM otp_codes WHERE flow_hash = $flow AND channel = $channel AND closed_at IS NULL ORDER BY id DESC LIMIT 1",
+                x => new CodeRow(x.Number("id"), x.TextOrNull("challenge_id"), x.Text("destination"), Parse(x.Text("expires_at"))), ("$flow", flow.Hash), ("$channel", channel.ToString())).SingleOrDefault();
+            if (row is null) return ("There is no code waiting to be checked. Ask for a new code.", null);
+            if (row.Challenge is null || row.Expires <= db.Clock.GetUtcNow())
+            {
+                // Expired, or a code from before the Invoxify email service, which only the earlier program could check.
+                connection.Execute("UPDATE otp_codes SET closed_at = $now WHERE id = $id", ("$now", db.Now), ("$id", row.Id));
+                return ("This code has expired. Ask for a new code.", null);
+            }
+            return ("", row);
+        });
+        if (waiting.Row is not { } code) throw new BillingException(waiting.Problem);
+
+        OtpCheck answer;
+        try { answer = otp.Verify(code.Challenge!, digits); }
+        catch (DeliveryException failure) { throw new BillingException(failure.Message); }
+        VerifiedReceipt? receipt = null;
+        if (answer.Receipt is { } signed)
+        {
+            try { receipt = otp.ReadReceipt(signed); }
+            catch (DeliveryException failure) { throw new BillingException(failure.Message); }
+        }
+
         // A wrong try must be saved, so the outcome leaves the transaction first and is raised afterwards.
         var problem = db.Write(connection =>
         {
             var flow = Open(connection, token);
-            var row = connection.Query("SELECT id, code_hash, attempts, expires_at FROM otp_codes WHERE flow_hash = $flow AND channel = $channel AND closed_at IS NULL ORDER BY id DESC LIMIT 1",
-                x => new { Id = x.Number("id"), Hash = x.Text("code_hash"), Attempts = x.Number("attempts"), Expires = x.Text("expires_at") }, ("$flow", flow.Hash), ("$channel", channel.ToString())).SingleOrDefault();
-            if (row is null) return "There is no code waiting to be checked. Ask for a new code.";
-            var now = db.Clock.GetUtcNow();
-            if (Parse(row.Expires) <= now)
+            if (receipt is null)
             {
-                connection.Execute("UPDATE otp_codes SET closed_at = $now WHERE id = $id", ("$now", Stamp(now)), ("$id", row.Id));
-                return "This code has expired. Ask for a new code.";
-            }
-            if (!OneTimeCodes.Verify(digits, row.Hash))
-            {
-                var attempts = row.Attempts + 1;
                 connection.Execute("UPDATE otp_codes SET attempts = $attempts, closed_at = $closed WHERE id = $id",
-                    ("$attempts", attempts), ("$closed", attempts >= MaxAttempts ? Stamp(now) : null), ("$id", row.Id));
-                db.Audit(connection, null, "wrong code", flow.UserId.ToString(CultureInfo.InvariantCulture), $"{flow.Purpose}, email, try {attempts}");
-                return attempts >= MaxAttempts ? "Too many wrong codes. That code no longer works: ask for a new one." : $"The code is not correct. {MaxAttempts - attempts} {(MaxAttempts - attempts == 1 ? "try" : "tries")} left.";
+                    ("$attempts", MaxAttempts - answer.AttemptsLeft), ("$closed", answer.Ended ? db.Now : null), ("$id", code.Id));
+                db.Audit(connection, null, "wrong code", flow.UserId.ToString(CultureInfo.InvariantCulture), $"{flow.Purpose}, email, {answer.AttemptsLeft} left");
+                return answer.Message;
             }
-            connection.Execute("UPDATE otp_codes SET verified_at = $now, closed_at = $now WHERE id = $id", ("$now", Stamp(now)), ("$id", row.Id));
+            var now = db.Clock.GetUtcNow();
+            if (receipt.ChallengeId != code.Challenge || receipt.Purpose != flow.Purpose || receipt.Binding != flow.Hash
+                || !string.Equals(receipt.Email, code.Destination, StringComparison.OrdinalIgnoreCase) || receipt.ExpiresAt <= now)
+            {
+                connection.Execute("UPDATE otp_codes SET closed_at = $now WHERE id = $id", ("$now", Stamp(now)), ("$id", code.Id));
+                db.Audit(connection, null, "receipt refused", flow.UserId.ToString(CultureInfo.InvariantCulture), $"{flow.Purpose}, email");
+                return "The verification could not be confirmed. Ask for a new code.";
+            }
+            if (connection.Scalar<long>("SELECT count(*) FROM otp_codes WHERE receipt_id = $receipt", ("$receipt", receipt.ChallengeId)) > 0)
+                return "This code was already used. Ask for a new code.";
+            connection.Execute("UPDATE otp_codes SET verified_at = $now, closed_at = $now, receipt_id = $receipt WHERE id = $id",
+                ("$now", Stamp(now)), ("$receipt", receipt.ChallengeId), ("$id", code.Id));
             db.Audit(connection, null, "code verified", flow.UserId.ToString(CultureInfo.InvariantCulture), $"{flow.Purpose}, email");
-            return null;
+            return (string?)null;
         });
         return problem is null ? Status(token) : throw new BillingException(problem);
     }
+
+    private sealed record CodeRow(long Id, string? Challenge, string Destination, DateTimeOffset Expires);
 
     public OtpStatus Status(string token)
     {
@@ -277,7 +308,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
                 { Closed: true, Attempts: >= MaxAttempts } => (CodeState.Locked, "Too many wrong codes. Ask for a new code."),
                 { Closed: true } => (CodeState.Expired, "This code no longer works. Ask for a new code."),
                 var x when x.Expires <= now => (CodeState.Expired, "The code has expired. Ask for a new code."),
-                _ => (CodeState.Sent, $"Code sent to {masked}, accepted by the mail service. It expires at {TimeZoneInfo.ConvertTime(last.Expires, db.Clock.LocalTimeZone):HH:mm}."),
+                _ => (CodeState.Sent, $"Code sent to {masked} by Invoxify email. It expires at {TimeZoneInfo.ConvertTime(last.Expires, db.Clock.LocalTimeZone):HH:mm}."),
             };
             var wait = last is null ? 0 : Math.Max(0, (int)Math.Ceiling((last.Created + ResendAfter - now).TotalSeconds));
             channels.Add(new ChannelStatus(channel, masked, state, note, state == CodeState.Verified ? 0 : wait, last is null ? MaxAttempts : (int)Math.Max(0, MaxAttempts - last.Attempts)));
@@ -348,8 +379,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
                 $"email {Contacts.Mask(user.Contacts.Email)} to {Contacts.Mask(email)}, mobile contact changed");
             return (user.Contacts, new ContactDetails(email, mobile, true, false));
         });
-        var text = $"The email or mobile contact information of your {Company()} login was changed. Email: {Contacts.Mask(after.Email)}. If you did not do this, tell your administrator now.";
-        Tell(session.UserId, "Your contact details were changed", text, Earlier(before, after));
+        Tell(session.UserId, SecurityNotice.ContactDetailsChanged, Earlier(before, after));
     }
 
     public ContactDetails ContactsOf(Session session)
@@ -383,7 +413,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
             return id;
         });
         if (userId is { } known)
-            Tell(known, "Account recovery was requested", $"Someone asked to recover your {Company()} login and replace its email. If it was not you, tell your administrator now. Nothing changes until an administrator approves it.");
+            Tell(known, SecurityNotice.RecoveryRequested);
     }
 
     public List<RecoveryRequest> RecoveryRequests(Session administrator)
@@ -424,8 +454,7 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
         });
         Session.Invalidate(userId);
         // Only the earlier email is told: the new email is not verified yet.
-        Tell(userId, "Your contact details were replaced", $"An administrator approved a recovery request for your {Company()} login and replaced its email and mobile number. If you did not ask for this, tell your administrator now.",
-            Earlier(before, after), verifiedOnly: false, onlyExtra: true);
+        Tell(userId, SecurityNotice.ContactDetailsReplaced, Earlier(before, after), verifiedOnly: false, onlyExtra: true);
     }
 
     public void RejectRecovery(Session administrator, long requestId, string note)
@@ -450,11 +479,13 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
 
     // ---- Notices ----------------------------------------------------------------------------------------------------------------------
 
-    public void NotifyPasswordChanged(long userId) =>
-        Tell(userId, "Your password was changed", $"The password of your {Company()} login was changed on {TimeZoneInfo.ConvertTime(db.Clock.GetUtcNow(), db.Clock.LocalTimeZone):dd-MM-yyyy 'at' HH:mm}. If you did not do this, tell your administrator now.");
+    public void NotifyPasswordChanged(long userId) => Tell(userId, SecurityNotice.PasswordChanged);
 
-    /// <summary>Sends a notice to the login's verified email and any earlier verified email given. Never stops the work it reports on.</summary>
-    public void Tell(long userId, string subject, string text, IEnumerable<(Channel Channel, string Destination)>? also = null, bool verifiedOnly = true, bool onlyExtra = false)
+    /// <summary>
+    /// Asks the email service to send a fixed notice to the login's verified email and any earlier verified email given.
+    /// Never stops the work it reports on.
+    /// </summary>
+    public void Tell(long userId, SecurityNotice notice, IEnumerable<(Channel Channel, string Destination)>? also = null, bool verifiedOnly = true, bool onlyExtra = false)
     {
         var targets = new List<(Channel, string)>();
         if (!onlyExtra)
@@ -468,10 +499,11 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
         targets.AddRange(also ?? []);
         foreach (var (channel, destination) in targets.Distinct())
         {
-            try { messenger.Send(channel, destination, new OutgoingMessage($"{Company()}: {subject}", text, Html: Html(Company(), subject, text))); }
+            if (channel != Channel.Email) continue;
+            try { otp.Notify(notice, destination); }
             catch (DeliveryException problem)
             {
-                try { db.Write(connection => db.Audit(connection, null, "notice not sent", userId.ToString(CultureInfo.InvariantCulture), $"{subject}, email {Contacts.Mask(destination)}: {problem.Message}")); }
+                try { db.Write(connection => db.Audit(connection, null, "notice not sent", userId.ToString(CultureInfo.InvariantCulture), $"{notice}, email {Contacts.Mask(destination)}: {problem.Message}")); }
                 catch (SqliteException) { } // the notice is a courtesy; the change itself is saved
             }
         }
@@ -554,29 +586,12 @@ public sealed class AccountSecurity(Database db, IMessenger messenger)
         connection.Execute("UPDATE otp_flows SET expires_at = $now WHERE user_id = $id AND used_at IS NULL AND expires_at > $now", ("$now", now), ("$id", userId));
     }
 
-    private string Company()
-    {
-        try { return new CompanyStore(db).Get().Name; }
-        catch (BillingException) { return "GST Billing"; }
-    }
-
-    private static string Html(string company, string purpose, string text, string? code = null)
-    {
-        var safeCompany = System.Net.WebUtility.HtmlEncode(company);
-        var safePurpose = System.Net.WebUtility.HtmlEncode(purpose);
-        var safeText = System.Net.WebUtility.HtmlEncode(text).Replace("\n", "<br>", StringComparison.Ordinal);
-        var codeBlock = code is null ? "" : $"<div style=\"margin:24px 0;padding:18px;text-align:center;background:#f2f5fb;border-radius:8px;font-size:30px;font-weight:700;letter-spacing:7px;color:#172b4d\">{System.Net.WebUtility.HtmlEncode(code)}</div>";
-        var codeNotice = code is null ? "" : "<p style=\"font-size:13px;color:#58677a\">This code expires in five minutes. Never share it with anyone.</p>";
-        return $"<!doctype html><html><body style=\"margin:0;background:#f5f7fa;font-family:Segoe UI,Arial,sans-serif;color:#26364a\"><div style=\"max-width:560px;margin:32px auto;padding:28px;background:#fff;border:1px solid #e2e7ef;border-radius:12px\"><div style=\"color:#172b4d;font-size:20px;font-weight:700\">{safeCompany}</div><div style=\"height:3px;background:#d5a93a;margin:16px 0 22px\"></div><h2 style=\"font-size:20px\">{safePurpose}</h2><p style=\"line-height:1.6\">{safeText}</p>{codeBlock}{codeNotice}</div></body></html>";
-    }
-
     /// <summary>
-    /// Stops before anything is made or counted when the email service is not set up, so nobody waits for a code that cannot come.
+    /// Stops before anything is made or counted when the email service cannot be used, so nobody waits for a code that cannot come.
     /// </summary>
     private void RequireReady(params Channel[] channels)
     {
-        var problems = channels.Distinct().Select(messenger.WhyNotReady).OfType<string>().Distinct().ToList();
-        if (problems.Count > 0) throw new BillingException("Email codes cannot be sent yet. " + string.Join(" ", problems) + " Ask an administrator.");
+        if (channels.Length > 0 && otp.WhyNotReady() is { } problem) throw new BillingException("Email codes cannot be sent right now. " + problem);
     }
 
     private static void RequirePassword(string password)

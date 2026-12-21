@@ -13,8 +13,11 @@ public partial class App : Application
     private Mutex? instance;
 
     public static Database Db { get; private set; } = null!;
-    /// <summary>Email delivery, set up in config\messaging.json in the data folder.</summary>
-    public static IMessenger Messenger { get; private set; } = null!;
+    /// <summary>
+    /// Email verification codes and security notices, by the Invoxify email service. Nothing to set up: the service address and its
+    /// public receipt key are built into the program (InvoxifyEmailServiceUrl and InvoxifyEmailReceiptKey in Billing.App.csproj).
+    /// </summary>
+    public static IOtpService Messenger { get; private set; } = null!;
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -41,8 +44,8 @@ public partial class App : Application
         try
         {
             Db = new Database(AppPaths.ForProgram(AppContext.BaseDirectory));
-            Messenger = new ConfiguredMessenger(Db.Paths.Messaging);
-            ConfiguredMessenger.SecretStore = SecretVault.Get;
+            Messenger = new ManagedOtpClient(EmailService.Url, EmailService.ReceiptKey,
+                () => SecretVault.Get(EmailService.InstallationSecret), value => SecretVault.Set(EmailService.InstallationSecret, value));
             var state = Db.Inspect();
             if (state == DatabaseState.Ready) { Db.AdoptCurrentName(); new Backups(Db).UpgradeIfNeeded(); } // backed up first, then upgraded once
             var window = new MainWindow();

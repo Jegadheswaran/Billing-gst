@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <!-- The Invoxify email verification service. Runs on a server, never inside the desktop program. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>Invoxify.OtpService</AssemblyName><RootNamespace>Invoxify.OtpService</RootNamespace>
+    <Product>Invoxify email verification service</Product>
+    <RuntimeIdentifiers></RuntimeIdentifiers><!-- hosted on Linux or Windows, not tied to the desktop program's win-x64 -->
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+  <ItemGroup><PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.16" /></ItemGroup>
+</Project>

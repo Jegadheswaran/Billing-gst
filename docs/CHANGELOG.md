@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased — Invoxify email service
+
+- Email codes and security notices now go through the Invoxify email service. Customers no longer enter SMTP hosts, Gmail App Passwords or any provider details; the email settings form is replaced by a "Managed by Invoxify" status.
+- The service (`server/Invoxify.OtpService`) makes, sends (Brevo) and checks the codes, and returns a signed receipt; the program accepts a verification only with a valid, unused receipt for this installation, purpose, address and verification.
+- Database format 5 adds two columns and an index to `otp_codes` (backed up first, nothing removed).
+
 ## Unreleased — email verification and SMTP
 
 - Added SMTP host, port, STARTTLS, username and sender configuration in email settings; changing SMTP usernames requires entering credentials again.

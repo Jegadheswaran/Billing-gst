@@ -56,21 +56,25 @@ Format 2 adds `invoice_delete_permit` and changes the trigger that guards issued
 
 Quotations, delivery challans and stock are left out, as you decided. Suppliers and purchases are not built and await your decision.
 
-## Email verification (format 3)
+## Email verification (formats 3 and 5)
+
+Codes are made, emailed and checked by the Invoxify email service (`server/Invoxify.OtpService`); see [EMAIL_SERVICE.md](EMAIL_SERVICE.md).
+The desktop program never sees a code and holds no email credentials.
 
 | Subject | Rule |
 |---|---|
-| Codes | 8 digits from the system's secure random source. Stored only as a PBKDF2 hash (100,000 rounds, own salt). Never logged. |
-| Life | 5 minutes, one use, 5 wrong tries, then it stops working |
-| New code | 60 seconds after the last at the earliest; it ends the earlier code. At most 6 per login per hour, and 6 verifications per login per hour. |
+| Codes | 8 digits from the service's secure random source, stored there only as a keyed hash. Never logged, never sent to the desktop. |
+| Life | 5 minutes, one use, 5 wrong tries, then it stops working (enforced by the service) |
+| New code | 60 seconds after the last at the earliest; it ends the earlier code. At most 6 per login per hour and 6 verifications per login per hour here, plus the service's own limits per address, installation and network. |
 | Verification | One email code. The screen holds a random 256-bit token; only its SHA-256 is stored. It lasts 15 minutes and is used once. A code for one purpose never completes another. |
+| Receipt | A right code earns a receipt signed by the service (ECDSA P-256). It counts only if its signature checks against the public key built into the program and it names this installation, the purpose, the address and this verification, is unexpired, and was not used before (`otp_codes.receipt_id` is unique). |
 | Sign-in | A login with an unverified email gets no session, even with the right password, until the email code is verified. Existing logins with no email can sign in to add one; any email they add must be verified. |
 | Contact change | Current email is verified first, then a new email; it is saved only after its code is verified. Mobile is contact information and has no verification state. Earlier verified email addresses are told. |
 | Recovery | A request changes nothing. Only another administrator can approve it, with a recorded identity check. The new email is saved unverified and must be verified before sign-in. A mobile number remains optional contact information. |
-| Sending | `config\messaging.json` holds email settings; the Settings screen keeps SMTP passwords in a Windows DPAPI current-user secret file beside that configuration, with environment variables as a fallback. Gmail uses STARTTLS and AUTH PLAIN with UTF-8 credentials over TLS. "Sent" means accepted by the provider. A failed send cancels its code at once. |
-| Audit | Codes sent or not, wrong codes, verifications, resets, contact changes and recovery decisions, with masked email addresses and never a code |
+| Sending | The service address and public receipt key are built in at publish time. The installation's own service id and secret are kept with Windows DPAPI in `config\messaging.secrets.json`. Only the email address, purpose and an opaque binding leave the computer. |
+| Audit | Codes sent or not, wrong codes, verifications, refused receipts, resets, contact changes and recovery decisions, with masked email addresses and never a code |
 
-Tables: `otp_flows`, `otp_codes`, `recovery_requests`, and `email`, `mobile`, `email_verified_at`, `mobile_verified_at`, `awaiting_verification` on `users` (`Schema/v3.sql`). Existing mobile columns and the historical `Sms` code value remain for database compatibility; authentication reads only `email_verified_at`, and obsolete pending mobile codes are closed without changing email codes or recovery records. No schema version change is needed.
+Tables: `otp_flows`, `otp_codes`, `recovery_requests`, and `email`, `mobile`, `email_verified_at`, `mobile_verified_at`, `awaiting_verification` on `users` (`Schema/v3.sql`). Format 5 (`Schema/v5.sql`) only adds `challenge_id` and `receipt_id` to `otp_codes`, with a unique index on `receipt_id`, and closes codes left open by the earlier program. Nothing is removed; logins and password hashes are unchanged.
 
 Password recovery starts from the registered email address, sends only a purpose-specific email code, and changes the password only after that code is consumed. OTPs are single-use and purpose-bound; changing a password closes unfinished flows for that user. Password recovery, administrator password reset, account disable/delete, role changes, and administrator-assisted account recovery invalidate the affected login's in-process session handles. This desktop application has no persistent server session store; sign-in sessions exist only in the running application process. Administrator-assisted account recovery requires an independent identity check and a second administrator's approval; the replacement email must still be verified before sign-in.
 

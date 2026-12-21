@@ -25,7 +25,7 @@ public sealed class Database(AppPaths paths, TimeProvider? clock = null)
     public static bool IsProduct(string? id) => id == ProductId
         || id is not null && EarlierProductIds.Contains(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(id))));
     /// <summary>1: the first format. 2: the newest issued invoice can be deleted (Schema/v2.sql). 3: email verification, contact fields and account recovery (Schema/v3.sql). 4: deleted logins (Schema/v4.sql).</summary>
-    public const int SchemaVersion = 4;
+    public const int SchemaVersion = 5;
 
     public AppPaths Paths { get; } = paths;
     public TimeProvider Clock { get; } = clock ?? TimeProvider.System;

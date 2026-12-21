@@ -26,3 +26,6 @@ docs/evidence/
 
 *.user
 .vs/
+
+# The email service's own database and development mail (server side)
+server/**/data/

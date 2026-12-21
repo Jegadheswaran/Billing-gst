@@ -77,7 +77,7 @@ public sealed class OtpPanel : StackPanel
         await Ui.Run(card.Frame, card.Message, () =>
         {
             try { next = security.Verify(status.Token, channel, typed); }
-            catch (BillingException problem) when (privateRecovery)
+            catch (BillingException) when (privateRecovery)
             { throw new BillingException("The code is incorrect, expired, or unavailable. Check the email and try again."); }
         }, () => status = next!);
         if (next is null) { card.Code.FocusBox(); Reload(); return; }
@@ -385,8 +385,8 @@ public sealed class SecurityView : UserControl
             if (!home.Session.Role.Allows(Permission.Administer)) return;
             body.Children.Add(Heading("Account recovery requests"));
             body.Children.Add(new RecoveryRequestsView(home));
-            body.Children.Add(Heading("Email service"));
-            body.Children.Add(new MessagingSetupView(home));
+            body.Children.Add(Heading("Email verification"));
+            body.Children.Add(new ManagedEmailStatusView());
         }
         (body.Width, body.HorizontalAlignment) = (760, HorizontalAlignment.Left);
         Content = body;
@@ -396,22 +396,6 @@ public sealed class SecurityView : UserControl
     internal static TextBlock Heading(string text) => new() { Text = text, Style = Ui.Style("Heading"), Margin = new Thickness(0, 22, 0, 10) };
 
     private static FrameworkElement Labelled(string label, FrameworkElement value) => Ui.Stack(new TextBlock { Text = label, Style = Ui.Style("Small"), Margin = new Thickness(0, 0, 0, 3) }, value);
-
-    /// <summary>Whether codes can be sent at all, and where to set it up. No key or password is ever shown.</summary>
-    private static FrameworkElement MessagingStatus()
-    {
-        var messenger = App.Messenger;
-        FrameworkElement Line(Channel channel)
-        {
-            var problem = messenger.WhyNotReady(channel);
-            var text = new TextBlock { Text = problem ?? "Set up. Whether a message arrives depends on the service; it reports only that it accepted it.", Style = Ui.Style("Small"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
-            return Ui.Stack(new StackPanel { Orientation = Orientation.Horizontal, Children = { new TextBlock { Text = "Email", Style = Ui.Style("Strong"), Width = 70 }, Ui.Tag(problem is null ? "Active" : "Overdue", problem is null ? "Ready" : "Not set up") } }, text);
-        }
-        var file = messenger is ConfiguredMessenger configured ? configured.File : "";
-        var note = SecurityFlows.Lead($"Settings are read from {file}. Passwords and service keys are not stored there or in the database. See docs\\MESSAGING_SETUP.md.");
-        note.Margin = new Thickness(0, 10, 0, 0);
-            return Ui.Stack(Ui.TitleBlock([(1, Line(Channel.Email))]), note);
-    }
 }
 
 /// <summary>Requests from people who lost access to their email. Only administrators see them; approving needs a recorded identity check.</summary>
@@ -476,103 +460,25 @@ public sealed class RecoveryRequestsView : UserControl
 }
 
 /// <summary>
-/// Settings for the email service. The Gmail app password is encrypted for this Windows user and never shown again.
+/// Email verification is managed by Invoxify: nothing to set up, and no credentials, provider keys or configuration forms are shown.
 /// </summary>
-public sealed class MessagingSetupView : UserControl
+public sealed class ManagedEmailStatusView : UserControl
 {
-    private const string GmailSecret = "BILLING_SMTP_PASSWORD";
-    private readonly ConfiguredMessenger messenger = (ConfiguredMessenger)App.Messenger;
-    private readonly HomeView home;
-    private readonly TextField host = new() { Label = "SMTP host", MaxLength = 255 }, port = new() { Label = "Port", MaxLength = 5 }, username = new() { Label = "SMTP username", MaxLength = 254 }, from = new() { Label = "Sender email address", MaxLength = 254 }, sender = new() { Label = "Sender name", MaxLength = 80 };
-    private readonly PasswordField gmailPassword = new() { Label = "SMTP password or Gmail App Password" };
-    private readonly CheckBox tls = new() { Content = "Use STARTTLS encryption", IsChecked = true, Margin = new Thickness(0, 2, 0, 10) };
-    private readonly TextBlock gmailSaved = Hint();
-    private readonly ContentControl state = new() { Focusable = false };
-    private readonly Message message = new();
-
-    public MessagingSetupView(HomeView home)
+    public ManagedEmailStatusView()
     {
-        this.home = home;
-        Load();
-        var save = Ui.IconButton(Glyph.Save, "Save email settings", "Primary", Save);
-        var testEmail = Ui.IconButton(Glyph.Mail, "Send a test email", "Secondary", TestEmail);
-        var form = Ui.Stack(
-            state,
-            Group("Email service", SecurityFlows.Lead("For Gmail SMTP, use an app password, not the normal Gmail password: turn on 2-Step Verification for the Google account, then create one at myaccount.google.com/apppasswords.")),
-            Ui.Columns(14, (1.3, host), (0.4, port)),
-            Ui.Columns(14, (1.3, username), (1.3, from)), sender, tls, gmailPassword, gmailSaved,
-            SecurityFlows.Lead("The service reports whether it accepted a message; it cannot confirm final delivery."),
-            message, Ui.Row(10, save, testEmail));
-        Content = form;
-    }
-
-    private static TextBlock Hint() => new() { Style = Ui.Style("Small"), Margin = new Thickness(0, -6, 0, 12), TextWrapping = TextWrapping.Wrap };
-
-    private static StackPanel Group(string title, UIElement lead) => Ui.Stack(new TextBlock { Text = title, Style = Ui.Style("Strong"), FontSize = 14, Margin = new Thickness(0, 14, 0, 6) }, lead);
-
-    private void Load()
-    {
-        MessagingSettings? settings = null;
-        try { settings = messenger.Current(); }
-        catch (DeliveryException problem) { message.Error(problem.Message); }
-        if (settings?.Email is { } email)
+        var problem = App.Messenger.WhyNotReady();
+        var title = new StackPanel { Orientation = Orientation.Horizontal, Children =
         {
-            host.Text = email.Host ?? "smtp.gmail.com";
-            port.Text = (email.Port ?? 587).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            username.Text = email.Username ?? "";
-            from.Text = email.From ?? email.Username ?? "";
-            tls.IsChecked = email.UseTls ?? true;
-        }
-        sender.Text = settings?.Email?.FromName ?? new CompanyStore(App.Db).Get().Name;
-        Describe();
-    }
-
-    private void Describe()
-    {
-        gmailSaved.Text = SecretVault.Has(GmailSecret) ? "An SMTP password is saved for this Windows user. Leave the password empty to keep it." : "No SMTP password is saved yet.";
-        var problem = messenger.WhyNotReady(Channel.Email);
-        var text = new TextBlock { Text = problem ?? "Settings and credentials are present. Send a test email to check whether the provider accepts them.", Style = Ui.Style("Small"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
-        state.Content = Ui.TitleBlock([(1, Ui.Stack(new StackPanel { Orientation = Orientation.Horizontal, Children = { new TextBlock { Text = "Email", Style = Ui.Style("Strong"), Width = 70 }, Ui.Tag(problem is null ? "Configured" : "Overdue", problem is null ? "Configured" : "Not set up") } }, text))]);
-    }
-
-    private void Save()
-    {
-        message.Clear();
-        try
+            new TextBlock { Text = "Managed by Invoxify", Style = Ui.Style("Strong"), Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center },
+            Ui.Tag(problem is null ? "Active" : "Overdue", problem is null ? "Active" : "Not available"),
+        } };
+        var text = new TextBlock
         {
-            var settings = messenger.Current() ?? new MessagingSettings();
-            if (host.Text.Trim().Length > 0 || username.Text.Trim().Length > 0)
-            {
-                if (!int.TryParse(port.Text, out var smtpPort) || smtpPort is < 1 or > 65535) throw new BillingException("Enter an SMTP port from 1 to 65535.");
-                var login = username.Text.Trim();
-                var senderAddress = Contacts.Email(from.Text);
-                var previous = settings.Email;
-                var sameLogin = previous?.Username?.Equals(login, StringComparison.OrdinalIgnoreCase) == true;
-                if (!sameLogin && gmailPassword.Password.Length == 0) throw new BillingException("Enter the SMTP password for this username. A saved password for another account will not be reused.");
-                settings.Email = new EmailSettings { Provider = EmailProvider.Smtp, Host = host.Text.Trim(), Port = smtpPort, UseTls = tls.IsChecked == true, Username = login, From = senderAddress, FromName = sender.Text.Trim(), PasswordVariable = GmailSecret };
-            }
-            var newPassword = gmailPassword.Password.Trim();
-            if (host.Text.Trim().Equals("smtp.gmail.com", StringComparison.OrdinalIgnoreCase)) newPassword = newPassword.Replace(" ", "", StringComparison.Ordinal);
-            if (newPassword.Length > 0) SecretVault.Set(GmailSecret, newPassword);
-            messenger.Save(settings);
-            gmailPassword.Clear();
-            Describe();
-            message.Success("Email settings saved.");
-        }
-        catch (Exception problem) when (problem is BillingException or IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
-        {
-            message.Error(problem.Message);
-        }
-    }
-
-    /// <summary>Sends one email now and reports only what the service answered: accepted, or the reason it was not.</summary>
-    private void TestEmail()
-    {
-        var to = new TextField { Label = "Email address", MaxLength = 254, Text = SecurityFlows.Service.ContactsOf(home.Session).Email };
-        var note = SecurityFlows.Lead("A short test email is sent now. Gmail requires 2-Step Verification and an App Password from the same account as the SMTP username; an ordinary Gmail password will be rejected.");
-        string? sentTo = null;
-        if (Dialog.Show("Send a test email", "Send a test email", [note, to], () => { var destination = Contacts.Email(to.Text); return () => { App.Messenger.Send(Channel.Email, destination, new OutgoingMessage("Test email", "This is a test from your billing program. Email for verification codes works.")); sentTo = destination; }; }, 440))
-            message.Success($"The email service accepted the test message for {sentTo}. Check that it arrives.");
-        Describe();
+            Text = problem ?? "Verification emails are automatically delivered. No email configuration is required.",
+            Style = Ui.Style("Small"), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6, 0, 0),
+        };
+        var privacy = SecurityFlows.Lead("Only the email address a code goes to is sent to the Invoxify email service. Invoices, customers, items, payments and passwords stay on this computer.");
+        privacy.Margin = new Thickness(0, 10, 0, 0);
+        Content = Ui.Stack(Ui.TitleBlock([(1, Ui.Stack(title, text))]), privacy);
     }
 }

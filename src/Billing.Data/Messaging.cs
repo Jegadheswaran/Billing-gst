@@ -1,364 +1,263 @@
+using System.Buffers.Text;
 using System.Net;
 using System.Net.Http;
-using System.Net.Http.Headers;
-using System.Net.Mail;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
 using System.Text;
-using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Billing.Core;
 
 namespace Billing.Data;
 
-/// <summary>What is sent by the configured email service.</summary>
-public sealed record OutgoingMessage(string Subject, string Text, string? Code = null, string? Html = null);
+/// <summary>The email service refused, could not be reached, or is not available. Its message never contains a code.</summary>
+public class DeliveryException(string message) : BillingException(message);
 
-/// <summary>Sending failed, or was not accepted. Its message never contains a code.</summary>
-public sealed class DeliveryException(string message) : BillingException(message);
+/// <summary>The service no longer knows this challenge (ended, replaced or too old): start a new one.</summary>
+public sealed class ChallengeEndedException(string message) : DeliveryException(message);
 
-/// <summary>Sends email. Success means the provider accepted the message; providers do not report delivery to a desktop program.</summary>
-public interface IMessenger
+/// <summary>Security notices the service can send. The service owns the wording; the program only chooses which.</summary>
+public enum SecurityNotice { PasswordChanged, ContactDetailsChanged, RecoveryRequested, ContactDetailsReplaced }
+
+/// <summary>A code the service has emailed. The program never sees the code itself.</summary>
+public sealed record OtpChallenge(string ChallengeId, DateTimeOffset ExpiresAt, int ResendAfterSeconds, int AttemptsLeft);
+
+/// <summary>The service's answer to a typed code: a signed receipt, or why not, with the tries left.</summary>
+public sealed record OtpCheck(string? Receipt, string Message, int AttemptsLeft, bool Ended);
+
+/// <summary>A receipt whose signature has been checked against the key built into this program.</summary>
+public sealed record VerifiedReceipt(string ChallengeId, OtpPurpose Purpose, string Email, string Binding, DateTimeOffset ExpiresAt);
+
+/// <summary>
+/// Email verification by the Invoxify email service. The service makes, sends and checks the codes; this program sends only an
+/// email address, the purpose and an opaque binding, and never sees a code or a provider key.
+/// </summary>
+public interface IOtpService
 {
-    /// <summary>Whether email has been set up, and if not, why.</summary>
-    string? WhyNotReady(Channel channel);
+    /// <summary>Null when codes can be requested, otherwise why not.</summary>
+    string? WhyNotReady();
 
-    /// <exception cref="DeliveryException">Not set up, refused, or not reached.</exception>
-    void Send(Channel channel, string destination, OutgoingMessage message);
+    /// <param name="binding">An opaque value naming this program's own verification; the receipt must carry it back.</param>
+    OtpChallenge Request(OtpPurpose purpose, string email, string binding);
+
+    /// <exception cref="ChallengeEndedException">The challenge has ended: request a new one.</exception>
+    OtpChallenge Resend(string challengeId);
+
+    OtpCheck Verify(string challengeId, string code);
+
+    /// <summary>Checks a receipt's signature and that it was issued to this installation.</summary>
+    /// <exception cref="DeliveryException">The receipt is not genuine, or not for this installation.</exception>
+    VerifiedReceipt ReadReceipt(string receipt);
+
+    void Notify(SecurityNotice notice, string email);
 }
 
 /// <summary>
-/// Reads <c>config\messaging.json</c> in the data folder on every send, so a change applies without restarting.
-/// The file holds no passwords or keys: it names the environment variables that do.
+/// Talks to the Invoxify email service over HTTPS. The service address and its public receipt key are fixed when the program is
+/// built (they are not customer settings). On first use the program registers itself and keeps the installation id and secret
+/// through <paramref name="loadCredential"/> and <paramref name="saveCredential"/>, encrypted for the Windows user.
 /// </summary>
-public sealed class ConfiguredMessenger(string file) : IMessenger
+public sealed class ManagedOtpClient(string? serviceUrl, string? receiptPublicKey, Func<string?> loadCredential, Action<string> saveCredential) : IOtpService
 {
     private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(20) };
-    private static readonly JsonSerializerOptions Options = new() { PropertyNameCaseInsensitive = true, ReadCommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true, Converters = { new JsonStringEnumConverter() } };
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private const string Unreachable = "The Invoxify email service cannot be reached. Check the internet connection and try again.";
+    private const string NotAvailable = "Email verification is not available in this copy of Invoxify. Contact Invoxify support.";
+    private readonly Lock gate = new();
+    private (string Id, string Secret)? credential;
 
-    public string File => file;
+    /// <summary>HTTPS only. Plain HTTP is accepted for this computer's own address, for development.</summary>
+    private Uri? Service => Uri.TryCreate(serviceUrl, UriKind.Absolute, out var url)
+        && (url.Scheme == Uri.UriSchemeHttps || (url.Scheme == Uri.UriSchemeHttp && url.IsLoopback)) ? url : null;
 
-    /// <summary>The program's own encrypted store of passwords and keys, looked in before the environment variables.</summary>
-    public static Func<string, string?>? SecretStore { get; set; }
-
-    /// <summary>The settings as saved, or null when there are none yet.</summary>
-    public MessagingSettings? Current() => System.IO.File.Exists(file) ? Read() : null;
-
-    /// <summary>Saves the settings. Passwords and keys are never written here.</summary>
-    public void Save(MessagingSettings settings)
+    public string? WhyNotReady()
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        var temporary = file + ".tmp";
-        System.IO.File.WriteAllText(temporary, JsonSerializer.Serialize(settings, new JsonSerializerOptions(Options) { WriteIndented = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull }));
-        System.IO.File.Move(temporary, file, overwrite: true);
-    }
-
-    public string? WhyNotReady(Channel channel)
-    {
-        try { return Problem(channel, Read()); }
-        catch (DeliveryException problem) { return problem.Message; }
-    }
-
-    public void Send(Channel channel, string destination, OutgoingMessage message)
-    {
-        if (channel != Channel.Email) throw new DeliveryException("Only email delivery is supported.");
-        var settings = Read();
-        if (Problem(channel, settings) is { } problem) throw new DeliveryException(problem);
-        var email = settings.Email!;
-        if (email.Provider == EmailProvider.Smtp) SendSmtp(email, destination, message);
-        else SendHttp(email.Http!, "email", destination, message);
-    }
-
-    private MessagingSettings Read()
-    {
-        if (!System.IO.File.Exists(file)) throw new DeliveryException("Email is not set up yet. An administrator can set it up in Settings › Security and account.");
-        try { return JsonSerializer.Deserialize<MessagingSettings>(System.IO.File.ReadAllText(file), Options) ?? new MessagingSettings(); }
-        catch (JsonException problem) { throw new DeliveryException($"{file} cannot be read: {problem.Message}"); }
-    }
-
-    private static string? Problem(Channel channel, MessagingSettings settings)
-    {
-        if (channel == Channel.Email)
-        {
-            if (settings.Email is not { } email) return "Email is not set up. Add an \"email\" section to the messaging settings.";
-            if (email.Provider == EmailProvider.Smtp)
-            {
-                if (string.IsNullOrWhiteSpace(email.Host) || string.IsNullOrWhiteSpace(email.From)) return "Email is not set up: the SMTP host and the From address are needed.";
-                if (Placeholder(email.From) || Placeholder(email.Username)) return "Email is not set up: enter the Gmail address in Settings › Security and account.";
-                if (!string.IsNullOrWhiteSpace(email.Username) && Secret(email.PasswordVariable) is null)
-                    return "Email is not set up: the email password has not been entered. Enter it in Settings › Security and account.";
-                return null;
-            }
-            return email.Http is null ? "Email is not set up: the \"http\" section for the email service is missing." : HttpProblem(email.Http, "Email");
-        }
-        throw new DeliveryException("Only email delivery is supported.");
-    }
-
-    /// <summary>A value from the example file that was not filled in.</summary>
-    private static bool Placeholder(string? value) => value?.Contains("YOUR", StringComparison.Ordinal) == true;
-
-    private static string? HttpProblem(HttpTemplate x, string name)
-    {
-        if (Placeholder(x.Url) || Placeholder(x.Body)) return $"{name} is not set up: enter the template ID in Settings › Security and account.";
-        if (!Uri.TryCreate(x.Url, UriKind.Absolute, out var url) || url.Scheme != Uri.UriSchemeHttps) return $"{name} is not set up: the service address must start with https://.";
-        if (!string.IsNullOrWhiteSpace(x.SecretVariable) && Secret(x.SecretVariable) is null) return $"{name} is not set up: the service key has not been entered. Enter it in Settings › Security and account.";
+        if (Service is null) return NotAvailable;
+        try { using var _ = PublicKey(); }
+        catch (Exception problem) when (problem is FormatException or CryptographicException or ArgumentException) { return NotAvailable; }
         return null;
     }
 
-    /// <summary>From the program's encrypted store, then an environment variable of this process, the Windows user or the computer. Never from the settings file.</summary>
-    private static string? Secret(string? variable)
+    public OtpChallenge Request(OtpPurpose purpose, string email, string binding) =>
+        Challenge(Call("v1/challenges", new { purpose = OtpPurposes.Name(purpose), email, binding }));
+
+    public OtpChallenge Resend(string challengeId) =>
+        Challenge(Call($"v1/challenges/{Uri.EscapeDataString(challengeId)}/resend", new { }));
+
+    public OtpCheck Verify(string challengeId, string code)
     {
-        if (string.IsNullOrWhiteSpace(variable)) return null;
-        if (SecretStore?.Invoke(variable) is { Length: > 0 } stored) return stored;
-        foreach (var target in new[] { EnvironmentVariableTarget.Process, EnvironmentVariableTarget.User, EnvironmentVariableTarget.Machine })
-            if (Environment.GetEnvironmentVariable(variable, target) is { Length: > 0 } value) return value;
-        return null;
+        var (status, reply) = Send($"v1/challenges/{Uri.EscapeDataString(challengeId)}/verify", new { code });
+        if (status == HttpStatusCode.OK && Text(reply, "receipt") is { Length: > 0 } receipt) return new OtpCheck(receipt, "", 0, true);
+        var left = reply.TryGetProperty("attemptsLeft", out var x) && x.ValueKind == JsonValueKind.Number ? x.GetInt32() : 0;
+        return (int)status switch
+        {
+            400 when Text(reply, "error") == "incorrect" => new OtpCheck(null, Message(status, reply), left, false),
+            400 => new OtpCheck(null, Message(status, reply), left, false),
+            404 or 410 => new OtpCheck(null, Message(status, reply), 0, true),
+            _ => throw new DeliveryException(Message(status, reply)),
+        };
     }
 
-    /// <summary>
-    /// Sends one email by SMTP, step by step: connect, secure the connection, sign in, send. A refusal names the step and
-    /// quotes the mail server's answer, so the cause is known instead of guessed. The password goes only over the secured
-    /// connection, and is never logged or shown.
-    /// </summary>
-    private static void SendSmtp(EmailSettings x, string to, OutgoingMessage message)
+    public void Notify(SecurityNotice notice, string email) =>
+        Call("v1/notices", new { kind = OtpPurposes.Notice(notice), email });
+
+    public VerifiedReceipt ReadReceipt(string receipt)
     {
-        var host = x.Host!;
-        var port = x.Port ?? 587;
-        var step = "connecting to " + host;
-        string? password = null;
-        string? authPayload = null;
         try
         {
-            using var tcp = new System.Net.Sockets.TcpClient { ReceiveTimeout = 30_000, SendTimeout = 30_000 };
-            if (!tcp.ConnectAsync(host, port).Wait(20_000)) throw new TimeoutException("No answer in 20 seconds.");
-            Stream stream = tcp.GetStream();
-            if (port == 465) stream = Secure(stream, host); // port 465 is secured from the start; 587 asks first
-            var smtp = new SmtpTalk(stream);
-            smtp.Expect(220);
-            step = "greeting the mail server";
-            var features = smtp.Command("EHLO gst-billing", 250);
-            if (port != 465 && (x.UseTls ?? true))
-            {
-                step = "securing the connection";
-                if (!features.Contains("STARTTLS", StringComparison.OrdinalIgnoreCase)) throw new SmtpRefusal("The mail server does not offer a secure connection.");
-                smtp.Command("STARTTLS", 220);
-                smtp = new SmtpTalk(Secure(stream, host));
-                features = smtp.Command("EHLO gst-billing", 250);
-            }
-            if (!string.IsNullOrWhiteSpace(x.Username))
-            {
-                step = "signing in";
-                if (!(stream is System.Net.Security.SslStream || smtp.Secured)) throw new SmtpRefusal("Signing in needs a secure connection.");
-                password = Secret(x.PasswordVariable) ?? throw new SmtpRefusal("No password is saved.");
-                authPayload = Convert.ToBase64String(Encoding.UTF8.GetBytes("\0" + x.Username + "\0" + password));
-                smtp.Command("AUTH PLAIN " + authPayload, 235); // never logged or shown
-            }
-            step = "checking the sender address";
-            smtp.Command($"MAIL FROM:<{x.From}>", 250);
-            step = "checking the recipient address";
-            smtp.Command($"RCPT TO:<{to}>", 250, 251);
-            step = "starting the email content transfer";
-            smtp.Command("DATA", 354);
-            step = "sending the email content";
-            smtp.Command(Compose(x, to, message) + "\r\n.", 250);
-            try { smtp.Command("QUIT", 221); } catch (Exception problem) when (problem is IOException or SmtpRefusal) { } // already accepted
+            var parts = receipt.Split('.');
+            if (parts.Length != 2) throw new FormatException();
+            using var key = PublicKey();
+            if (!key.VerifyData(Encoding.ASCII.GetBytes(parts[0]), Base64Url.DecodeFromChars(parts[1]), HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
+                throw new FormatException();
+            var claims = JsonSerializer.Deserialize<ReceiptClaims>(Base64Url.DecodeFromChars(parts[0])) ?? throw new FormatException();
+            if (claims.Type != ReceiptClaims.CurrentType || claims.InstallationId != Credential().Id || !OtpPurposes.TryParse(claims.Purpose, out var purpose))
+                throw new FormatException();
+            return new VerifiedReceipt(claims.ChallengeId, purpose, claims.Email, claims.Binding, DateTimeOffset.FromUnixTimeSeconds(claims.ExpiresAt));
         }
-        catch (Exception problem) when (problem is SmtpRefusal or IOException or System.Net.Sockets.SocketException or TimeoutException
-            or System.Security.Authentication.AuthenticationException or AggregateException or InvalidOperationException)
+        catch (Exception problem) when (problem is FormatException or CryptographicException or JsonException or ArgumentException)
         {
-            var cause = problem is AggregateException { InnerException: { } inner } ? inner : problem;
-            var reason = cause.Message;
-            var safe = Clean(reason, password, authPayload);
-            throw new DeliveryException($"The email could not be sent while {step}: {safe}{Advice(host, step, safe, cause)}");
+            throw new DeliveryException("The verification could not be confirmed. Ask for a new code.");
         }
     }
 
-    private static System.Net.Security.SslStream Secure(Stream stream, string host)
+    // ---- HTTP -----------------------------------------------------------------------------------------------------------------------
+
+    private ECDsa PublicKey()
     {
-        var ssl = new System.Net.Security.SslStream(stream, leaveInnerStreamOpen: false); // the certificate must be valid for host
-        ssl.AuthenticateAsClient(host);
-        return ssl;
+        var key = ECDsa.Create();
+        try { key.ImportSubjectPublicKeyInfo(Convert.FromBase64String(receiptPublicKey ?? ""), out _); }
+        catch { key.Dispose(); throw; }
+        return key;
     }
 
-    private static string Advice(string host, string step, string reason, Exception problem)
+    private static OtpChallenge Challenge(JsonElement reply)
     {
-        bool Has(string words) => reason.Contains(words, StringComparison.OrdinalIgnoreCase);
-        if (Has("5.7.8") || Has("BadCredentials") || Has("not accepted"))
-            return host.Equals("smtp.gmail.com", StringComparison.OrdinalIgnoreCase)
-                ? " Gmail rejected the credentials. Confirm the username is the intended complete Gmail address, then create a new App Password for that same account at myaccount.google.com/apppasswords and save it here. An ordinary Gmail password will not work."
-                : " Check the SMTP username and password, then save the provider's current SMTP credentials.";
-        if (Has("5.7.9") || Has("5.7.14") || Has("WebLogin") || Has("InvalidSecondFactor"))
-            return " Google wants the account checked: sign in to this Gmail account in a browser, confirm any security alert, then try again. An app password needs 2-Step Verification.";
-        if (step == "signing in" && Has("closed"))
-            return " Google closed the connection at sign-in, which it does when it distrusts the computer's address (often a VPN) or the account is restricted. Check for a security alert in the Gmail account.";
-        if (step == "checking the sender address") return " The provider rejected the sender address. Use the authenticated address or a sender alias already authorized by the provider.";
-        if (step == "checking the recipient address") return " Check the recipient address and the provider's recipient restrictions.";
-        if (step == "securing the connection") return " The server did not complete STARTTLS. Confirm the host, port and encryption setting required by the provider; credentials were not sent.";
-        if (Has("421") || Has("450") || Has("451") || Has("454") || Has("4.7.0") || Has("rate limit") || Has("too many"))
-            return " The provider may be throttling email. Wait before retrying and check the provider's sending limits.";
-        if (problem is System.Security.Authentication.AuthenticationException || Has("certificate"))
-            return " The secure TLS connection or certificate validation failed. Check the computer's date, network inspection settings, and provider TLS requirements.";
-        if (problem is System.Net.Sockets.SocketException socket && socket.SocketErrorCode == System.Net.Sockets.SocketError.HostNotFound)
-            return " The SMTP host could not be found. Check the host name and DNS/network access.";
-        if (problem is TimeoutException or TaskCanceledException) return " The SMTP server did not respond in time. Check network access and try again later.";
-        if (problem is System.Net.Sockets.SocketException) return " The SMTP server connection failed. Check the host, port, firewall and provider availability.";
-        return "";
-    }
-
-    /// <summary>A UTF-8 plain text email, with an optional HTML alternative.</summary>
-    private static string Compose(EmailSettings x, string to, OutgoingMessage message)
-    {
-        static string Word(string text) => "=?UTF-8?B?" + Convert.ToBase64String(Encoding.UTF8.GetBytes(text)) + "?=";
-        var boundary = "invoxify_" + Guid.NewGuid().ToString("N");
-        var body = Convert.ToBase64String(Encoding.UTF8.GetBytes(message.Text.Replace("\r\n", "\n").Replace("\n", "\r\n")), Base64FormattingOptions.InsertLineBreaks);
-        var domain = x.From!.Split('@')[^1];
-        return string.Join("\r\n",
-            $"From: {(string.IsNullOrWhiteSpace(x.FromName) ? "" : Word(x.FromName) + " ")}<{x.From}>",
-            $"To: <{to}>",
-            $"Subject: {Word(message.Subject)}",
-            "Date: " + DateTimeOffset.Now.ToString("ddd, dd MMM yyyy HH:mm:ss ", System.Globalization.CultureInfo.InvariantCulture) + DateTimeOffset.Now.ToString("zzz", System.Globalization.CultureInfo.InvariantCulture).Replace(":", ""),
-            $"Message-ID: <{Guid.NewGuid():N}@{domain}>",
-            "MIME-Version: 1.0",
-            message.Html is null ? "Content-Type: text/plain; charset=utf-8" : $"Content-Type: multipart/alternative; boundary=\"{boundary}\"",
-            message.Html is null ? "Content-Transfer-Encoding: base64" : "",
-            "",
-            message.Html is null ? body : string.Join("\r\n",
-                $"--{boundary}", "Content-Type: text/plain; charset=utf-8", "Content-Transfer-Encoding: base64", "", body,
-                $"--{boundary}", "Content-Type: text/html; charset=utf-8", "Content-Transfer-Encoding: base64", "",
-                Convert.ToBase64String(Encoding.UTF8.GetBytes(message.Html.Replace("\r\n", "\n").Replace("\n", "\r\n")), Base64FormattingOptions.InsertLineBreaks),
-                $"--{boundary}--"));
-    }
-
-    private sealed class SmtpRefusal(string message) : Exception(message);
-
-    /// <summary>Line-by-line SMTP commands and replies.</summary>
-    private sealed class SmtpTalk(Stream stream)
-    {
-        private readonly StreamReader reader = new(stream, Encoding.ASCII, false, 1024, leaveOpen: true);
-        public bool Secured => stream is System.Net.Security.SslStream;
-
-        public string Expect(params int[] codes)
-        {
-            var lines = new List<string>();
-            string line;
-            do
-            {
-                line = reader.ReadLine() ?? throw new IOException("The mail server closed the connection.");
-                lines.Add(line);
-            } while (line.Length > 3 && line[3] == '-');
-            var reply = string.Join(" ", lines.Select(l => l.Length > 4 ? l[4..] : l));
-            if (!int.TryParse(line.AsSpan(0, Math.Min(3, line.Length)), out var code) || !codes.Contains(code))
-                throw new SmtpRefusal($"the mail server answered {line[..Math.Min(3, line.Length)]} {reply}");
-            return reply;
-        }
-
-        public string Command(string command, params int[] codes)
-        {
-            stream.Write(Encoding.UTF8.GetBytes(command + "\r\n"));
-            stream.Flush();
-            return Expect(codes);
-        }
-    }
-
-    private static void SendHttp(HttpTemplate x, string name, string to, OutgoingMessage message)
-    {
-        var json = (x.ContentType ?? "application/json").Contains("json", StringComparison.OrdinalIgnoreCase);
-        var secret = Secret(x.SecretVariable) ?? "";
-        // Address: each value escaped for a URL. Header: as it is. Body: escaped for JSON, or for a form.
-        string Fill(string template, string part)
-        {
-            var values = new Dictionary<string, string>
-            {
-                ["{to}"] = to,
-                ["{subject}"] = message.Subject, ["{text}"] = message.Text, ["{html}"] = message.Html ?? "", ["{code}"] = message.Code ?? "", ["{secret}"] = secret,
-            };
-            foreach (var (key, value) in values)
-                template = template.Replace(key, part switch
-                {
-                    "header" => value,
-                    "body" when json => JsonEncodedText.Encode(value, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString(),
-                    _ => Uri.EscapeDataString(value),
-                }, StringComparison.Ordinal);
-            return template;
-        }
-        HttpResponseMessage response;
-        string reply;
         try
         {
-            using var request = new HttpRequestMessage(new HttpMethod(x.Method ?? "POST"), Fill(x.Url!, "url"));
-            foreach (var (header, value) in x.Headers ?? []) request.Headers.TryAddWithoutValidation(header, Fill(value, "header"));
-            if (!string.IsNullOrEmpty(x.Body)) request.Content = new StringContent(Fill(x.Body, "body"), Encoding.UTF8, MediaTypeHeaderValue.Parse(x.ContentType ?? "application/json").MediaType!);
-            response = Http.Send(request);
+            return new OtpChallenge(Text(reply, "challengeId") ?? throw new FormatException(),
+                reply.GetProperty("expiresAt").GetDateTimeOffset(), reply.GetProperty("resendAfterSeconds").GetInt32(), reply.GetProperty("attemptsLeft").GetInt32());
+        }
+        catch (Exception problem) when (problem is FormatException or KeyNotFoundException or InvalidOperationException)
+        {
+            throw new DeliveryException("The Invoxify email service gave an answer this program does not understand. Update Invoxify.");
+        }
+    }
+
+    /// <summary>A request that must succeed. A refusal becomes a <see cref="DeliveryException"/> with the service's own explanation.</summary>
+    private JsonElement Call(string path, object body)
+    {
+        var (status, reply) = Send(path, body);
+        if ((int)status is >= 200 and < 300) return reply;
+        if ((int)status is 404 or 410 && path.Contains("/challenges/", StringComparison.Ordinal)) throw new ChallengeEndedException(Message(status, reply));
+        throw new DeliveryException(Message(status, reply));
+    }
+
+    /// <summary>Sends with this installation's credential. If the service no longer knows the installation, registers again once.</summary>
+    private (HttpStatusCode Status, JsonElement Reply) Send(string path, object body)
+    {
+        if (WhyNotReady() is { } problem) throw new DeliveryException(problem);
+        var result = Post(path, body, Credential());
+        if (result.Status != HttpStatusCode.Unauthorized) return result;
+        (string Id, string Secret) fresh;
+        lock (gate) credential = fresh = Register();
+        return Post(path, body, fresh);
+    }
+
+    private (HttpStatusCode Status, JsonElement Reply) Post(string path, object body, (string Id, string Secret)? who)
+    {
+        try
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(Service!, path)) { Content = JsonContent.Create(body, options: Json) };
+            if (who is { } x) request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", $"{x.Id}.{x.Secret}");
+            using var response = Http.Send(request);
             using var reader = new StreamReader(response.Content.ReadAsStream());
-            reply = reader.ReadToEnd();
+            var text = reader.ReadToEnd();
+            JsonElement reply = default;
+            try { if (text.Length > 0) reply = JsonDocument.Parse(text).RootElement.Clone(); }
+            catch (JsonException) { }
+            return (response.StatusCode, reply.ValueKind == JsonValueKind.Object ? reply : Empty);
         }
-        catch (Exception problem) when (problem is HttpRequestException or TaskCanceledException or IOException or UriFormatException or FormatException)
+        catch (Exception problem) when (problem is HttpRequestException or TaskCanceledException or IOException)
         {
-            var cause = problem is HttpRequestException { InnerException: { } inner } ? inner : problem;
-            var detail = cause switch
-            {
-                TaskCanceledException => "timed out",
-                System.Security.Authentication.AuthenticationException => "failed TLS certificate validation",
-                System.Net.Sockets.SocketException { SocketErrorCode: System.Net.Sockets.SocketError.HostNotFound } => "could not resolve the provider host",
-                System.Net.Sockets.SocketException => "could not connect to the provider",
-                UriFormatException or FormatException => "has an invalid endpoint or content type",
-                IOException => "ended unexpectedly",
-                _ => "could not be reached",
-            };
-            // Do not include the raw exception: HttpRequestException can include a URL containing {secret} or {code}.
-            throw new DeliveryException($"The {name} service request {detail}. Check the HTTPS endpoint and network, then try again.");
-        }
-        using (response)
-        {
-            if (!response.IsSuccessStatusCode) throw new DeliveryException($"The {name} service refused the message ({(int)response.StatusCode} {response.ReasonPhrase}).");
-            if (!string.IsNullOrEmpty(x.SuccessContains) && !reply.Contains(x.SuccessContains, StringComparison.OrdinalIgnoreCase))
-                throw new DeliveryException($"The {name} service did not confirm that it accepted the message.");
+            throw new DeliveryException(Unreachable); // the raw error is not shown: it could name addresses or internals
         }
     }
 
-    /// <summary>Error text from a provider, shortened. It never holds the code: the code is only in the message body.</summary>
-    private static string Clean(string text, params string?[] secrets)
+    private static JsonElement Empty => JsonDocument.Parse("{}").RootElement.Clone();
+
+    private (string Id, string Secret) Credential()
     {
-        foreach (var secret in secrets.Where(s => !string.IsNullOrEmpty(s))) text = text.Replace(secret!, "[redacted]", StringComparison.Ordinal);
-        text = text.Replace("\r", " ").Replace("\n", " ");
-        return text.Length > 240 ? text[..240] + "…" : text;
+        lock (gate)
+        {
+            if (credential is { } known) return known;
+            if (loadCredential() is { } saved && saved.Split('.', 2) is [{ Length: > 0 } id, { Length: > 0 } secret]) return (credential = (id, secret)).Value;
+            return (credential = Register()).Value;
+        }
+    }
+
+    private (string Id, string Secret) Register()
+    {
+        var (status, reply) = Post("v1/installations", new { }, null);
+        if (status != HttpStatusCode.Created || Text(reply, "installationId") is not { } id || Text(reply, "installationSecret") is not { } secret)
+            throw new DeliveryException(Message(status, reply));
+        saveCredential($"{id}.{secret}");
+        return (id, secret);
+    }
+
+    private static string? Text(JsonElement reply, string name) =>
+        reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    /// <summary>The service's own sentence, which never holds a code or key; otherwise a plain one.</summary>
+    private static string Message(HttpStatusCode status, JsonElement reply)
+    {
+        if (Text(reply, "message") is { Length: > 0 } message) return message.Length > 200 ? message[..200] : message;
+        return (int)status switch
+        {
+            429 => "Too many requests. Try again in a few minutes.",
+            >= 500 => "The Invoxify email service is not available right now. Try again in a few minutes.",
+            _ => "The Invoxify email service refused the request.",
+        };
+    }
+
+    private sealed record ReceiptClaims(
+        [property: JsonPropertyName("typ")] string Type,
+        [property: JsonPropertyName("rid")] string ChallengeId,
+        [property: JsonPropertyName("iid")] string InstallationId,
+        [property: JsonPropertyName("pur")] string Purpose,
+        [property: JsonPropertyName("eml")] string Email,
+        [property: JsonPropertyName("bnd")] string Binding,
+        [property: JsonPropertyName("iat")] long IssuedAt,
+        [property: JsonPropertyName("exp")] long ExpiresAt)
+    {
+        public const string CurrentType = "invoxify.otp-receipt.v1";
     }
 }
 
-public enum EmailProvider { Smtp, Http }
-
-public sealed class MessagingSettings
+/// <summary>The names the email service uses for purposes and notices.</summary>
+public static class OtpPurposes
 {
-    public EmailSettings? Email { get; set; }
-}
+    public static string Name(OtpPurpose purpose) => purpose switch
+    {
+        OtpPurpose.Activate => "registration",
+        OtpPurpose.ResetPassword => "password-recovery",
+        OtpPurpose.ConfirmIdentity => "identity-check",
+        _ => "email-change",
+    };
 
-public sealed class EmailSettings
-{
-    public EmailProvider Provider { get; set; } = EmailProvider.Smtp;
-    public string? Host { get; set; }
-    public int? Port { get; set; }
-    public bool? UseTls { get; set; }
-    public string? Username { get; set; }
-    /// <summary>The name of the environment variable holding the SMTP password.</summary>
-    public string? PasswordVariable { get; set; } = "BILLING_SMTP_PASSWORD";
-    public string? From { get; set; }
-    public string? FromName { get; set; }
-    /// <summary>For a transactional email service reached by a web request instead of SMTP.</summary>
-    public HttpTemplate? Http { get; set; }
-}
+    public static bool TryParse(string? name, out OtpPurpose purpose)
+    {
+        foreach (var candidate in Enum.GetValues<OtpPurpose>())
+            if (Name(candidate) == name) { purpose = candidate; return true; }
+        purpose = default;
+        return false;
+    }
 
-/// <summary>
-/// A web request to a provider. In the address and headers, and in the body, these are replaced:
-/// {to}, {subject}, {text}, {html}, {code} and {secret}, the value of <see cref="SecretVariable"/>.
-/// </summary>
-public sealed class HttpTemplate
-{
-    public string? Url { get; set; }
-    public string? Method { get; set; } = "POST";
-    public Dictionary<string, string>? Headers { get; set; }
-    public string? ContentType { get; set; } = "application/json";
-    public string? Body { get; set; }
-    /// <summary>The name of the environment variable holding the provider's key.</summary>
-    public string? SecretVariable { get; set; }
-    /// <summary>Text the provider's reply must contain for the message to count as accepted, such as "success".</summary>
-    public string? SuccessContains { get; set; }
+    public static string Notice(SecurityNotice notice) => notice switch
+    {
+        SecurityNotice.PasswordChanged => "password-changed",
+        SecurityNotice.ContactDetailsChanged => "contact-details-changed",
+        SecurityNotice.RecoveryRequested => "recovery-requested",
+        _ => "contact-details-replaced",
+    };
 }

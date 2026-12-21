@@ -17,7 +17,7 @@ public sealed class Limits
 public sealed record ServiceSettings(
     string DatabasePath, byte[] Pepper, string ReceiptPrivateKey,
     string Provider, string SenderAddress, string SenderName, string ProductName, string? BrevoApiKey, string? DropFolder,
-    bool RequireHttps, IReadOnlyList<string> KnownProxies, Limits Limits)
+    bool RequireHttps, IReadOnlyList<string> KnownProxies, bool BehindPlatformProxy, Limits Limits)
 {
     public static ServiceSettings From(IConfiguration config, IHostEnvironment environment)
     {
@@ -48,6 +48,7 @@ public sealed record ServiceSettings(
         return new ServiceSettings(
             config["Storage:Database"] ?? "data/otp.db", pepper, receiptKey,
             provider, sender, config["Email:SenderName"] ?? "Invoxify", config["Email:ProductName"] ?? "Invoxify", brevoKey, drop,
-            config.GetValue("Hosting:RequireHttps", true), config.GetSection("Hosting:KnownProxies").Get<string[]>() ?? [], limits);
+            config.GetValue("Hosting:RequireHttps", true), config.GetSection("Hosting:KnownProxies").Get<string[]>() ?? [],
+            config.GetValue("Hosting:BehindPlatformProxy", false), limits);
     }
 }

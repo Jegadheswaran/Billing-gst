@@ -1,0 +1,34 @@
+# Render blueprint for the Invoxify email service (free plan). Render reads this file when you create a Blueprint
+# from the repository. Secrets are marked sync: false: Render asks for them in its dashboard; they are never in this file.
+services:
+  - type: web
+    name: invoxify-otp
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./server/Invoxify.OtpService/Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - key: Email__Provider
+        value: Brevo
+      - key: Email__SenderName
+        value: Invoxify
+      # Render's own proxy is the only way in, so its forwarded client address and HTTPS scheme are trusted.
+      - key: Hosting__BehindPlatformProxy
+        value: "true"
+      # Per-network limits raised in case many offices share an address; per-email limits stay as they are.
+      - key: Limits__CodesPerIpPerHour
+        value: "300"
+      - key: Limits__RegistrationsPerIpPerDay
+        value: "200"
+      - key: Limits__RequestsPerIpPerMinute
+        value: "300"
+      - key: Security__Pepper
+        sync: false
+      - key: Receipts__PrivateKey
+        sync: false
+      - key: Brevo__ApiKey
+        sync: false
+      - key: Email__SenderAddress
+        sync: false

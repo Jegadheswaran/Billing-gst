@@ -39,6 +39,12 @@ builder.Services.Configure<ForwardedHeadersOptions>(forwarded =>
     forwarded.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
     forwarded.ForwardLimit = 1;
     foreach (var proxy in settings.KnownProxies) forwarded.KnownProxies.Add(IPAddress.Parse(proxy));
+    if (settings.BehindPlatformProxy)
+    {
+        // A hosting platform (such as Render) whose own proxy is the only way in: its forwarded address and scheme are trusted.
+        forwarded.KnownProxies.Clear();
+        forwarded.KnownIPNetworks.Clear();
+    }
 });
 
 // A first, coarse limit per IP address. The finer limits (per email, installation and challenge) are in OtpEngine.

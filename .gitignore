@@ -29,3 +29,6 @@ docs/evidence/
 
 # The email service's own database and development mail (server side)
 server/**/data/
+
+# This computer's own email service: program, secrets, database and development mail. Never in the repository.
+local-service/
